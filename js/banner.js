@@ -4,18 +4,31 @@
 function buildRequiredConditionsBlock(cause) {
   const rc = cause && cause.requiredConditions;
   if (!rc || !rc.lines || !rc.lines.length) return '';
-  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // Quiet by default: only the protection elements carry colour. Groups are small labels,
+  // supervision is dimmed, and every long explanation sits in the row's hover tooltip.
   const rows = rc.lines.map(l => {
-    const color = l.kind === 'element' ? '#fde68a' : l.kind === 'supervision' ? '#94a3b8' : '#fecaca';
-    const weight = l.kind === 'group' ? 600 : 400;
-    const lastTag = l.last ? ' <span style="font-size:10px;font-weight:700;padding:1px 6px;border-radius:3px;background:#7f1d1d;color:#fecaca;margin-left:4px;">LAST TO ARRIVE</span>' : '';
-    const bullet = l.kind === 'group' ? '▸' : l.kind === 'supervision' ? '·' : '•';
-    return `<div style="padding-left:${l.depth * 18}px;color:${color};font-weight:${weight};">${bullet} ${esc(l.text)}${lastTag}</div>`;
+    const pad = `padding-left:${l.depth * 16}px;`;
+    const tip = l.tip ? ` title="${esc(l.tip)}"` : '';
+    const last = l.last ? `<span style="font-size:9.5px;font-weight:700;letter-spacing:.04em;padding:0 5px;border-radius:3px;border:1px solid #b91c1c;color:#fca5a5;margin-left:6px;">LAST</span>` : '';
+    const tag = l.tag ? `<span style="font-size:10.5px;color:#94a3b8;margin-left:6px;">${esc(l.tag)}</span>` : '';
+    if (l.kind === 'any') return `<div style="${pad}font-size:11px;color:#94a3b8;font-style:italic;margin-top:1px;"${tip}>${esc(l.what)}</div>`;
+    if (l.kind === 'group') return `<div style="${pad}margin-top:5px;font-size:11.5px;color:#cbd5e1;"${tip}>
+        <span style="font-family:var(--mono);font-weight:600;color:#e2e8f0;">${esc(l.bit)}</span>
+        <span style="color:#94a3b8;margin-left:6px;">${esc(l.what)}</span>${tag}${last}</div>`;
+    const dim = l.kind === 'supervision';
+    const chip = l.state ? `<span style="display:inline-block;width:26px;text-align:center;font-size:9.5px;font-weight:700;border-radius:3px;margin-right:6px;
+        ${l.state === 'on' ? 'background:rgba(34,197,94,.15);color:#86efac;' : 'background:rgba(148,163,184,.15);color:#cbd5e1;'}">${l.state.toUpperCase()}</span>` : '';
+    return `<div style="${pad}display:flex;align-items:baseline;gap:0;font-size:12px;${dim ? 'opacity:.55;' : ''}"${tip}>
+        ${chip}<span style="font-family:var(--mono);min-width:64px;color:${dim ? '#cbd5e1' : '#fde68a'};">${esc(l.bit)}</span>
+        <span style="color:#e2e8f0;margin-left:8px;">${esc(l.what)}</span>
+        ${l.setting ? `<span style="font-family:var(--mono);font-size:11px;color:#94a3b8;margin-left:8px;">${esc(l.setting)}</span>` : ''}${tag}${last}</div>`;
   }).join('');
-  return `<div style="font-size:12.5px;line-height:1.6;margin-bottom:16px;padding:8px 12px;border-left:3px solid #7f1d1d;background:rgba(127,29,29,0.15);border-radius:4px;">
-    <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#fca5a5;margin-bottom:4px;">Needed together (${esc(rc.equationName || 'TR')}: ${esc(rc.term)})</div>
+  return `<div style="line-height:1.55;margin-bottom:16px;padding:8px 12px;border-left:2px solid #7f1d1d;background:rgba(127,29,29,0.10);border-radius:4px;">
+    <div style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.06em;color:#94a3b8;margin-bottom:2px;"
+      title="Every condition below had to be true at once. Breaker status bits (52A/52B) are left out. Settings are converted to primary; hover a row for the relay setting and details.">
+      What had to be true · <span style="font-family:var(--mono);text-transform:none;letter-spacing:0;">${esc(rc.equationName || 'TR')}: ${esc(rc.term)}</span></div>
     ${rows}
-    <div style="font-size:11px;color:#94a3b8;margin-top:4px;">Breaker status bits (52A/52B) are left out. Settings are the relay's own (secondary) values.</div>
   </div>`;
 }
 
