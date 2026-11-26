@@ -25,8 +25,14 @@ function buildMeasuredPanel(P, A) {
   const o = m && m.op;
   if (!o) return '';
   const under = o.kind === 'min';
-  const pri = v => (o.ratio && o.priUnit && v != null && isFinite(v))
-    ? `${mpFmt(o.priUnit === 'V pri' ? v * o.ratio / 1000 : v * o.ratio)} ${o.priUnit === 'V pri' ? 'kV' : 'A'} pri` : '';
+  // Primary is the big number (what SynchroWAVe shows for the event); secondary goes underneath,
+  // and the pickup's secondary figure is labelled as the setting, as QuickSet shows it. A record
+  // with no ratio (SEL-851 elements) stays in the units of its pickup.
+  const hasPri = !!(o.ratio && o.priUnit);
+  const priUnit = o.priUnit === 'V pri' ? 'kV pri' : 'A pri';
+  const big = v => hasPri ? mpFmt(mpToPri(o, v)) : mpFmt(v);
+  const bigUnit = hasPri ? priUnit : o.unit;
+  const sec = v => (hasPri && v != null && isFinite(v)) ? `${mpFmt(v)} ${o.unit}` : '';
   const mult = v => (v == null || !isFinite(v)) ? '' : `${v.toFixed(2)}× pickup`;
   // An under-element tripped because the value was BELOW pickup; an over-element, above.
   const beyond = o.multTrip == null ? null : under ? o.multTrip < 1 : o.multTrip > 1;
@@ -40,18 +46,18 @@ function buildMeasuredPanel(P, A) {
     <div class="mp-body">
       <div class="mp-stat ${tone}">
         <div class="mp-k">At the trip</div>
-        <div class="mp-v">${mpFmt(o.trip)} <small>${mpEsc(o.unit)}</small></div>
-        <div class="mp-s">${[mult(o.multTrip), pri(o.trip)].filter(Boolean).join(' · ')}</div>
+        <div class="mp-v">${big(o.trip)} <small>${mpEsc(bigUnit)}</small></div>
+        <div class="mp-s">${[mult(o.multTrip), sec(o.trip)].filter(Boolean).join(' · ')}</div>
       </div>
       <div class="mp-stat">
         <div class="mp-k">${under ? 'Lowest' : 'Highest'} in record</div>
-        <div class="mp-v">${mpFmt(o.peak)} <small>${mpEsc(o.unit)}</small></div>
-        <div class="mp-s">${[mult(o.multPeak), when ? when + ' from trip' : ''].filter(Boolean).join(' · ')}</div>
+        <div class="mp-v">${big(o.peak)} <small>${mpEsc(bigUnit)}</small></div>
+        <div class="mp-s">${[mult(o.multPeak), sec(o.peak), when ? when + ' from trip' : ''].filter(Boolean).join(' · ')}</div>
       </div>
       <div class="mp-stat mp-pick">
         <div class="mp-k">Pickup</div>
-        <div class="mp-v">${mpFmt(o.pickup)} <small>${mpEsc(o.unit)}</small></div>
-        <div class="mp-s">${under ? 'trips below this' : 'trips above this'}</div>
+        <div class="mp-v">${big(o.pickup)} <small>${mpEsc(bigUnit)}</small></div>
+        <div class="mp-s">${hasPri ? `setting ${mpFmt(o.pickup)} ${mpEsc(o.unit)} · ` : ''}${under ? 'trips below this' : 'trips above this'}</div>
       </div>
       <div class="mp-trend" id="mpTrend"></div>
     </div>

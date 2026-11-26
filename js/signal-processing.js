@@ -364,8 +364,9 @@ function evalOcRowAtIdx(A, row, idx) {
     element: el, type, asserted, multiple: multiple.toFixed(2),
     overPickup, torqueBlocked: tcBlocks, torqueControl: tcExprText, torqueNote: tcNote,
     blocked: tcBlocks && gatesElement,
-    pickup: `${pickupSec} A sec (${pickupPri.toFixed(0)} A pri)`,
-    measured: `${measuredSec.toFixed(3)} A sec (${measuredPri.toFixed(1)} A pri)`,
+    // Primary first, as SynchroWAVe shows the event; the secondary setting as QuickSet shows it.
+    pickup: `${fmtPri(pickupPri)} A pri (setting ${pickupSec} A sec)`,
+    measured: `${fmtPri(measuredPri)} A pri (${measuredSec.toFixed(3)} A sec)`,
     timeDelay: delayUnit === 'cycles' ? `${delay} cycles` : `TD=${delay}`,
     operationTime: (asserted && !tcBlocks && opTime !== null && opTime < 9999)
       ? (opTime < 1 ? `${(opTime * 1000).toFixed(1)} ms` : `${opTime.toFixed(2)} sec`)
@@ -376,6 +377,13 @@ function evalOcRowAtIdx(A, row, idx) {
 // Primary<->secondary conversions for a single raw channel reading, matching the basis
 // established for the 59YN1 investigation: SEL pickups/VNOM are always secondary V, while the
 // exported analog channel can be secondary-referenced OR primary-referenced (kV or plain V).
+// A primary value at a sensible precision: 6.0, 48.9, 312, 12.47.
+function fmtPri(v) {
+  if (v == null || !isFinite(v)) return '—';
+  const a = Math.abs(v);
+  return a >= 100 ? v.toFixed(0) : a >= 10 ? v.toFixed(1) : a >= 1 ? v.toFixed(2) : v.toFixed(3);
+}
+
 function rawToSecondaryV(cd, raw, ptr) {
   const primaryKV = cd.isPrimaryDataV ? (cd.voltChannelIsKV ? raw : raw / 1000) : (raw * ptr) / 1000;
   return primaryKV * 1000 / ptr;
@@ -401,10 +409,14 @@ function evalVoltRowAtIdx(A, row, idx) {
   const pickupChart = secondaryVToRaw(cd, row.pickup, ptr);
   const asserted = row.type === 'UV' ? secV < row.pickup : secV > row.pickup;
   const pct = (row.pickup / (cd.VNOM || 1) * 100).toFixed(1);
+  // Primary kV first (as SynchroWAVe shows it), then the secondary setting (as QuickSet shows it).
+  // The chart figure is added only when the chart plots something other than primary.
+  const kvPri = sec => fmtPri(sec * (ptr || 1) / 1000);
+  const chartNote = v => cd.isPrimaryDataV ? '' : ` &nbsp;=&nbsp; ${v.toFixed(2)} ${cd.voltUnit} (chart)`;
   return {
     element: row.element, type: row.typeLabel, terminal: row.term, kind: row.kind,
-    pickup: `${row.pickup.toFixed(2)} V sec (${pct}% VNOM) &nbsp;=&nbsp; ${pickupChart.toFixed(2)} ${cd.voltUnit} (chart)`,
-    measured: `${secV.toFixed(2)} V sec &nbsp;=&nbsp; ${raw.toFixed(2)} ${cd.voltUnit} (chart)`,
+    pickup: `${kvPri(row.pickup)} kV pri (setting ${row.pickup.toFixed(2)} V sec, ${pct}% VNOM)${chartNote(pickupChart)}`,
+    measured: `${kvPri(secV)} kV pri (${secV.toFixed(2)} V sec)${chartNote(raw)}`,
     asserted,
   };
 }

@@ -128,10 +128,14 @@ function tripMeasurementsCev(P, A) {
   const hit = tripMeasCauseRow(A);
   if (hit && hit.oc) {
     const s = cd.current[hit.oc.seriesKey];
-    const r = red(s, iSec, false);
+    // A current-present check read under NOT (SV16 := NOT 50P1T) trips when current falls BELOW
+    // its pickup, so it is an under-element here: the low point matters, not the high.
+    const role = A.currentElementRoles && A.currentElementRoles[hit.oc.el];
+    const under = !!(role && role.role === 'load-detector' && (tc.negElements || []).some(n => String(n).replace(/[PT]$/, '') === hit.oc.el));
+    const r = red(s, iSec, under);
     if (r) op = {
-      element: hit.oc.el, bit: hit.label, kind: 'max', quantity: TRIP_MEAS_OC_QTY[hit.oc.seriesKey] || hit.oc.seriesKey,
-      unit: 'A sec', pickup: hit.oc.pickup, trip: r.trip, peak: r.max, peakMs: r.maxMs,
+      element: hit.oc.el, bit: hit.label, kind: under ? 'min' : 'max', quantity: TRIP_MEAS_OC_QTY[hit.oc.seriesKey] || hit.oc.seriesKey,
+      unit: 'A sec', pickup: hit.oc.pickup, trip: r.trip, peak: under ? r.min : r.max, peakMs: under ? r.minMs : r.maxMs,
       ratio: CTR, priUnit: 'A pri',
     };
   } else if (hit && hit.v) {
