@@ -1,4 +1,24 @@
 
+// Every condition a combined (AND) trip needed at once, as an indented list. Protection
+// elements are bright, supervision bits dim, and the condition that arrived last is tagged.
+function buildRequiredConditionsBlock(cause) {
+  const rc = cause && cause.requiredConditions;
+  if (!rc || !rc.lines || !rc.lines.length) return '';
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const rows = rc.lines.map(l => {
+    const color = l.kind === 'element' ? '#fde68a' : l.kind === 'supervision' ? '#94a3b8' : '#fecaca';
+    const weight = l.kind === 'group' ? 600 : 400;
+    const lastTag = l.last ? ' <span style="font-size:10px;font-weight:700;padding:1px 6px;border-radius:3px;background:#7f1d1d;color:#fecaca;margin-left:4px;">LAST TO ARRIVE</span>' : '';
+    const bullet = l.kind === 'group' ? '▸' : l.kind === 'supervision' ? '·' : '•';
+    return `<div style="padding-left:${l.depth * 18}px;color:${color};font-weight:${weight};">${bullet} ${esc(l.text)}${lastTag}</div>`;
+  }).join('');
+  return `<div style="font-size:12.5px;line-height:1.6;margin-bottom:16px;padding:8px 12px;border-left:3px solid #7f1d1d;background:rgba(127,29,29,0.15);border-radius:4px;">
+    <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#fca5a5;margin-bottom:4px;">Needed together (${esc(rc.equationName || 'TR')}: ${esc(rc.term)})</div>
+    ${rows}
+    <div style="font-size:11px;color:#94a3b8;margin-top:4px;">Breaker status bits (52A/52B) are left out. Settings are the relay's own (secondary) values.</div>
+  </div>`;
+}
+
 function renderBanner() {
   if (PARSED.format === 'form6') { renderForm6Banner(); return; }
   if (PARSED.format === 'sel851') { renderSel851Banner(); return; }
@@ -166,7 +186,8 @@ function renderBanner() {
             </div>
             <div class="trip-compare" id="tripCompare"></div>
             ${cause.crossEvent ? '<div style="display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:4px;background:var(--yellow-dim);color:var(--yellow);font-size:11px;font-weight:600;margin-bottom:10px;border:1px solid #5c4506"><span>🔗</span> CROSS-EVENT: Condition started in a prior event record</div>' : ''}
-            <p style="color:${cause.isEventReport ? '#bfdbfe' : '#fecaca'};font-size:13px;margin-bottom:16px;line-height:1.6;">${cause.causeDetail}</p>
+            <p style="color:${cause.isEventReport ? '#bfdbfe' : '#fecaca'};font-size:13px;margin-bottom:${cause.requiredConditions ? 8 : 16}px;line-height:1.6;">${cause.causeDetail}</p>
+            ${buildRequiredConditionsBlock(cause)}
           </div>
           ${buildBannerSideNotes(PARSED, ANALYSIS)}
         </div>

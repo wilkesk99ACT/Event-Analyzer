@@ -120,6 +120,10 @@ function buildBugReportText(what, expected, now, includeFiles) {
       if (c.sourceEquationName || P.tripEquationName) L.push(`Equation:    ${c.sourceEquationName || P.tripEquationName}`);
       if (c.causeChain?.length) L.push(`Chain:       ${c.causeChain.map(s => s.label).join(' → ')}`);
       if (c.causeDetail) L.push(`Detail:      ${strip(c.causeDetail)}`);
+      if (c.requiredConditions?.lines?.length) {
+        L.push(`Needed:      ${c.requiredConditions.term}`);
+        c.requiredConditions.lines.forEach(l => L.push(`             ${'  '.repeat(l.depth)}- ${l.text}${l.last ? '  [last to arrive]' : ''}`));
+      }
     } else {
       L.push('Headline:    (no cause resolved)');
     }

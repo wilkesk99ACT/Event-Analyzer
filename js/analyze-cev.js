@@ -510,7 +510,300 @@ function analyzeCEV(P, prevEvent) {
     }
   }
 
-  const EDGE_OPS = new Set(['R_TRIG', 'F_TRIG', 'R_TRIGGER', 'F_TRIGGER']);
+  // ── What a 50-element is used for: overcurrent, or "site is carrying current" ──
+  // Many DG sites set one 50 level (often 50P1) far below normal load so that its pickup means
+  // "the site is producing" — it is ANDed with voltage elements as supervision, or read under
+  // NOT to detect that current has gone. Calling that an overcurrent trip is wrong. Elsewhere the
+  // same element is a real overcurrent element. This decides which, per relay and per record:
+  //   overcurrent   — its pickup/timed bit is a stand-alone term of the trip equation
+  //   load-detector — any of: it was picked up under the load before the event; it is read only
+  //                   under NOT; a settings comment describes it as a current-present/minimum-
+  //                   current check; its pickup is a quarter or less of the other elements on the
+  //                   same quantity
+  //   unknown       — none of the above (treated as overcurrent, as before)
+  const currentRoleCache = {};
+  const LOAD_COMMENT_RE = /MIN(IMUM)?\.?\s*CURRENT|CURRENT\s*(<|PRESENT|LOW|BELOW|LESS|DETECT|SUPERV)|NO\s+CURRENT|LOAD\s*(CURRENT|PRESENT|DETECT)|\bLOADED\b|ONLINE|PRODUC/i;
+  function currentElementRole(bitName) {
+    const m = String(bitName).match(/^(50[PGQN]\d)[PT]?$/);
+    if (!m) return null;
+    const base = m[1];
+    if (currentRoleCache[base]) return currentRoleCache[base];
+    const reasons = [];
+    const pickupSec = OC ? OC[base + 'P'] : null;
+    const seriesKey = { P: 'maxPhaseI', G: 'groundI', Q: 'negSeq3I', N: 'neutralI' }[base[2]];
+    const series = A.cursorData && A.cursorData.current[seriesKey];
+    const toSec = v => (iDataIsPrimary ? v / CTR : v);
+    // Load before the event: median over the first full cycle window of the record.
+    let loadSec = null;
+    if (series && series.length > 2 * cyc) {
+      const w = series.slice(cyc, Math.min(series.length, Math.max(2 * cyc, Math.min(trigIdx || 0, 4 * cyc)))).filter(isFinite).sort((a, b) => a - b);
+      if (w.length) loadSec = toSec(w[Math.floor(w.length / 2)]);
+    }
+    const initiallyPicked = (P.initialDigitalState || []).includes(base + 'P');
+    // Usage in the trip equation(s) and every SV.
+    const tripBranches = typeof tripAst !== 'undefined' && tripAst ? splitTopOr(tripAst) : [];
+    const directTrip = tripBranches.some(b => b.op === 'VAR' && (b.name === base + 'T' || b.name === base + 'P'));
+    const eqs = [...tripEqSources.map(s => ({ text: s.raw || s.text || '', comment: '' })),
+                 ...svSettings.map(s => ({ text: s.equation.split('#')[0], comment: s.equation.includes('#') ? s.equation.split('#').slice(1).join('#') : '' }))];
+    const tokRe = new RegExp('(NOT\\s+)?\\b' + base + '[PT]?\\b', 'g');
+    let posUses = 0, negUses = 0, commentHit = null;
+    for (const e of eqs) {
+      let mm; tokRe.lastIndex = 0;
+      let used = false;
+      while ((mm = tokRe.exec(e.text)) !== null) { used = true; mm[1] ? negUses++ : posUses++; }
+      if (used && e.comment && LOAD_COMMENT_RE.test(e.comment)) commentHit = e.comment.trim();
+    }
+    const others = (A.protectionRows || []).filter(r => r.seriesKey === seriesKey && r.el !== base && r.pickup > 0).map(r => r.pickup);
+    const lowestOther = others.length ? Math.min(...others) : null;
+
+    let role = 'unknown';
+    if (directTrip) {
+      role = 'overcurrent';
+      reasons.push(`${base}${tripBranches.some(b => b.op === 'VAR' && b.name === base + 'T') ? 'T' : 'P'} trips on its own in the trip equation`);
+    } else {
+      if (pickupSec && loadSec != null && loadSec >= pickupSec) reasons.push(`it was picked up under normal load before the event (about ${loadSec.toFixed(2)} A sec against a ${pickupSec} A sec pickup)`);
+      else if (initiallyPicked) reasons.push(`${base}P was already picked up when the record started`);
+      if (negUses > 0 && posUses === 0) reasons.push(`the settings only read it under NOT (current gone)`);
+      if (commentHit) reasons.push(`a settings comment describes it as a current check ("${commentHit}")`);
+      if (pickupSec && lowestOther && pickupSec <= 0.25 * lowestOther) reasons.push(`its pickup (${pickupSec} A sec) is a quarter or less of the next ${base[2] === 'P' ? 'phase' : base[2]} element (${lowestOther} A sec)`);
+      if (reasons.length) role = 'load-detector';
+    }
+    const res = { base, role, reasons, pickupSec, pickupPri: pickupSec != null ? pickupSec * CTR : null,
+                  loadSec, loadPri: loadSec != null ? loadSec * CTR : null };
+    currentRoleCache[base] = res;
+    (A.currentElementRoles = A.currentElementRoles || {})[base] = res;
+    return res;
+  }
+  const isLoadDetector = name => { const r = currentElementRole(name); return !!(r && r.role === 'load-detector'); };
+
+  // ── What a physical input or latch bit means on THIS relay ──
+  // SV28-style trips hinge on field inputs (IN301…IN306) and latches (LT01), and the names alone
+  // say nothing. The settings usually say it for us:
+  //   52A := IN301 OR IN303 OR IN305   → those are breaker CLOSED-status contacts (one per pole)
+  //   52B := IN302 AND IN304 AND IN306 → those are OPEN-status contacts
+  //   SV12 := NOT IN311 # POWER SUPPLY ALARM TIMER → IN311 is what that comment is about
+  //   SET01 := ... # AUTO MODE / RST01 := ... # TEST MODE → LT01 set = auto mode
+  // Pole letters come from an SV comment naming the phase next to that input, else from the
+  // input's position in the 52A/52B equation (first = A), and say which.
+  function settingEquationRaw(name) {
+    const safe = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = (P.raw || '').match(new RegExp('^' + safe + '\\s*:=\\s*(.*)$', 'm'));
+    if (!m) return null;
+    const eq = m[1].split('#')[0].trim();
+    const comment = m[1].includes('#') ? m[1].split('#').slice(1).join('#').trim() : '';
+    return eq && eq !== 'NA' ? { eq, comment } : null;
+  }
+  const inputMeaningCache = {};
+  function inputMeaning(name) {
+    if (name in inputMeaningCache) return inputMeaningCache[name];
+    let res = null;
+    const tokRe = new RegExp('\\b' + name + '\\b');
+    if (/^IN\d+$/.test(name)) {
+      for (const [bit, what] of [['52A', 'breaker closed-status contact'], ['52A3P', 'breaker closed-status contact'], ['52B', 'breaker open-status contact']]) {
+        const se = settingEquationRaw(bit);
+        if (!se || !tokRe.test(se.eq)) continue;
+        const ins = se.eq.match(/\bIN\d+\b/g) || [];
+        let pole = null, poleSrc = '';
+        // An SV comment naming a phase, on an equation that uses this input.
+        for (const sv of svSettings) {
+          const [eq, ...c] = sv.equation.split('#');
+          const pm = c.join('#').match(/\b(?:PHASE|POLE)\s+([ABC])\b/i);
+          if (pm && tokRe.test(eq) && (eq.match(/\bIN\d+\b/g) || []).length === 1) { pole = pm[1].toUpperCase(); poleSrc = `from the ${sv.label} comment`; break; }
+        }
+        if (!pole && ins.length === 3) { pole = 'ABC'[ins.indexOf(name)]; poleSrc = `by its position in ${bit}`; }
+        res = { short: `${pole ? `pole ${pole} ` : ''}${what}`, source: `${bit} := ${se.eq}${pole ? `; pole ${poleSrc}` : ''}` };
+        break;
+      }
+      if (!res) {
+        // The simplest SV that reads it and carries a comment.
+        const users = svSettings.filter(sv => sv.equation.includes('#') && tokRe.test(sv.equation.split('#')[0]))
+          .sort((a, b) => a.equation.split('#')[0].length - b.equation.split('#')[0].length);
+        if (users.length) {
+          const u = users[0], eq = u.equation.split('#')[0].trim(), c = u.equation.split('#').slice(1).join('#').trim();
+          res = { short: `input read by ${u.label} (${c})`, source: `${u.label} := ${eq} # ${c}` };
+        }
+      }
+    } else if (/^LT\d+$/.test(name)) {
+      const n = name.slice(2);
+      const set = settingEquationRaw('SET' + n) || settingEquationRaw('SET' + n.padStart(2, '0'));
+      const rst = settingEquationRaw('RST' + n) || settingEquationRaw('RST' + n.padStart(2, '0'));
+      if (set && set.comment) res = { short: `latch: set = ${set.comment}${rst && rst.comment ? `, reset = ${rst.comment}` : ''}`, source: `SET${n} := ${set.eq}` };
+    }
+    inputMeaningCache[name] = res;
+    return res;
+  }
+  // "IN301 (pole A breaker closed-status contact)" — or just the name when nothing is known.
+  const namedInput = n => { const m = inputMeaning(n); return m ? `${n} (${m.short})` : n; };
+
+  // ── Required conditions for a combined (AND) trip ──
+  // Walks the pruned logic tree of the branch that tripped and lists every condition that had
+  // to hold at once, with the protection elements named and their pickup settings. Without it a
+  // trip like "SV15T AND SV16T" was credited only to whichever bit arrived last (SV16T, current
+  // dropping out), and the 59Q1/59G1 that armed SV15T never appeared in the explanation.
+  // Breaker-status and always-true bits are left out: they hold for every trip and say nothing.
+  const TRIVIAL_REQ_RE = /^(52[AB]\w*|RELAY_EN|1|__EMPTY__)$/;
+  const PROT_REQ_RE = /^(27|59|81|5[01]|67|32|78|3?PWR|25|55|SAG|SW[ABC]|I2I1|TOSLP|BTFAIL|PWR_SRC)/;
+  function reqElementSetting(name) {
+    const m = name.match(/^(27|59|50|51|67|81)/);
+    if (!m) return '';
+    const base = name.replace(/[PT]$/, '');
+    const v = getSettingNum(P, [base + 'P']);
+    if (v == null) return '';
+    const unit = { '27': 'V', '59': 'V', '50': 'A', '51': 'A', '67': 'A', '81': 'Hz' }[m[1]];
+    return `${base}P = ${v.toFixed(2)} ${unit}`;
+  }
+  function reqBitText(name, negated) {
+    if (/^SV\d+T?$/.test(name)) {
+      const info = svEquationInfo(parseInt(name.slice(2)));
+      const eq = info ? ` (${info.label} := ${info.equationText}${info.comment ? ' # ' + info.comment : ''})` : '';
+      return `${negated ? 'NOT ' : ''}${name}${eq}`;
+    }
+    const role = currentElementRole(name);
+    if (role && role.role === 'load-detector') {
+      const pri = role.pickupPri != null ? ` (pickup ${role.pickupSec} A sec ≈ ${role.pickupPri.toFixed(1)} A primary${role.loadPri != null ? `; current at the start of the record ≈ ${role.loadPri.toFixed(1)} A primary` : ''})` : '';
+      return negated
+        ? `${name} was off: current had fallen below the ${role.base} current-present check${pri}. Current going away, not an overcurrent`
+        : `${name} picked up: ${role.base} is a current-present check here ("site is carrying current"), not overcurrent protection${pri}`;
+    }
+    const isProt = PROT_REQ_RE.test(name);
+    const state = negated ? 'was off' : !isProt ? 'was on' : /T$/.test(name) ? 'timed out' : 'picked up';
+    const im = inputMeaning(name);
+    if (im) {
+      // Say what the state MEANS, not just on/off: "IN301 off: pole A not reading closed".
+      const pm = im.short.match(/^pole ([ABC]) breaker (closed|open)-status contact$/);
+      if (pm) return `${name} ${negated ? 'off' : 'on'}: pole ${pm[1]} ${negated ? 'not reading ' + pm[2] : pm[2]}`;
+      if (/closed-status|open-status/.test(im.short)) return `${name} ${negated ? 'off' : 'on'}: ${im.short} ${negated ? 'not made' : 'made'}`;
+      const lm = im.short.match(/^latch: set = (.*?)(?:, reset = (.*))?$/);
+      if (lm) return `${name} ${negated ? 'off' : 'on'}: ${negated ? (lm[2] || 'not ' + lm[1]) : lm[1]}`;
+      return `${name} ${negated ? 'off' : 'on'} (${im.short})`;
+    }
+    const el = typeof explainElementBit === 'function' ? explainElementBit(name, P, freq) : null;
+    const short = el && el.short ? (negated ? el.short.replace(/\s*\(timed out\)$/, '') : el.short) : '';
+    const extras = [short, reqElementSetting(name)].filter(Boolean).join('; ');
+    return `${name} ${state}${extras ? ` (${extras})` : ''}`;
+  }
+  function collectRequirements(node) {
+    if (!node) return [];
+    switch (node.op) {
+      case 'VAR':
+        return TRIVIAL_REQ_RE.test(node.name) ? [] : [{ type: 'bit', name: node.name, negated: false }];
+      case 'NOT': {
+        const c = node.child;
+        if (c && (c.op === 'VAR' || c.op === 'SVNODE' || c.op === 'TIMERNODE')) {
+          const name = c.refName || c.name || c.label;
+          return TRIVIAL_REQ_RE.test(name) ? [] : [{ type: 'bit', name, negated: true }];
+        }
+        // NOT (A AND B AND C): true because at least one was off. List the ones that were off.
+        const leaves = [];
+        (function walk(n) {
+          if (!n) return;
+          if (n.op === 'VAR' || n.op === 'SVNODE' || n.op === 'TIMERNODE') { const nm = n.refName || n.name || n.label; if (!n.value && !TRIVIAL_REQ_RE.test(nm)) leaves.push(nm); return; }
+          (n.children || []).forEach(walk);
+          if (n.child && (n.op === 'REDGE' || n.op === 'FEDGE')) walk(n.child);
+        })(c);
+        if (c && c.op === 'AND' && leaves.length) return [{ type: 'notall', expr: bakedTreeToStr(c), off: leaves }];
+        return [{ type: 'expr', text: 'NOT ' + bakedTreeToStr(c) }];
+      }
+      case 'REDGE': case 'FEDGE': return collectRequirements(node.child);
+      case 'AND': return node.children.flatMap(collectRequirements);
+      case 'OR': {
+        const opts = node.children.map(collectRequirements).filter(l => l.length);
+        if (opts.length <= 1) return opts[0] || [];
+        return [{ type: 'any', options: opts }];
+      }
+      case 'SVNODE':
+        return [{ type: 'sv', label: node.refName || node.label, svLabel: node.label, comment: node.comment,
+                  inputsAtRise: !!node.inputsAtRise, reqs: collectRequirements(node.child) }];
+      case 'TIMERNODE':
+        if (node.child && node.child.op === 'SVNODE') {
+          const inner = collectRequirements(node.child)[0];
+          return [Object.assign({}, inner, { label: node.label, pickupDelay: node.pickupDelay })];
+        }
+        return TRIVIAL_REQ_RE.test(node.label) ? [] : [{ type: 'bit', name: node.label, negated: false }];
+      default: return [];
+    }
+  }
+  function bakedTreeToStr(n) {
+    if (!n) return '';
+    switch (n.op) {
+      case 'VAR': return n.name;
+      case 'SVNODE': case 'TIMERNODE': return n.refName || n.label;
+      case 'NOT': return 'NOT ' + bakedTreeToStr(n.child);
+      case 'REDGE': case 'FEDGE': return bakedTreeToStr(n.child);
+      case 'AND': case 'OR': {
+        // Flatten same-operator chains: (A AND B) AND C → (A AND B AND C).
+        const flat = [];
+        (function f(x) { if (x.op === n.op) x.children.forEach(f); else flat.push(x); })(n);
+        return '(' + flat.map(bakedTreeToStr).join(` ${n.op} `) + ')';
+      }
+      default: return '?';
+    }
+  }
+  // Leaf counts: an "either of" group counts once, an SV counts as what it needed.
+  function countRequirements(list) {
+    return list.reduce((n, r) => n + (r.type === 'sv' ? Math.max(1, countRequirements(r.reqs)) : 1), 0);
+  }
+  function requirementElements(list, out) {
+    out = out || { pos: [], neg: [] };
+    for (const r of list) {
+      if (r.type === 'bit' && !/^SV\d+T?$/.test(r.name)) (r.negated ? out.neg : out.pos).push(r.name);
+      else if (r.type === 'any') r.options.forEach(o => requirementElements(o, out));
+      else if (r.type === 'sv') requirementElements(r.reqs, out);
+    }
+    return out;
+  }
+  // Flat, indented lines for the banner and the bug report. kind: group | element | supervision.
+  function requirementLines(list, depth, lastArrived, out, isOnAtTrip) {
+    out = out || [];
+    for (const r of list) {
+      if (r.type === 'bit') {
+        const isProt = PROT_REQ_RE.test(r.name);
+        out.push({ depth, kind: isProt ? 'element' : 'supervision', text: reqBitText(r.name, r.negated),
+                   last: r.name === lastArrived });
+      } else if (r.type === 'expr') {
+        out.push({ depth, kind: 'supervision', text: r.text });
+      } else if (r.type === 'notall') {
+        const allPoles = r.off.every(n => /closed-status/.test(inputMeaning(n)?.short || ''));
+        out.push({ depth, kind: 'group', text: allPoles
+          ? `At least one pole not reading closed, i.e. NOT ${r.expr} (${r.off.length === 3 ? 'here all three were open' : 'here ' + r.off.length + ' were open'}):`
+          : `Not all of ${r.expr} on; any one off is enough. Off here:` });
+        r.off.forEach(n => out.push({ depth: depth + 1, kind: 'element', text: reqBitText(n, true), last: n === lastArrived }));
+      } else if (r.type === 'any') {
+        const n = r.options.length;
+        out.push({ depth, kind: 'group', text: n === 2 ? 'Either of these (either was enough; both were asserted):'
+                                                       : `Any one of these (any was enough; all ${n} were asserted):` });
+        r.options.forEach(o => requirementLines(o, depth + 1, lastArrived, out, isOnAtTrip));
+      } else if (r.type === 'sv') {
+        const svInfo = svEquationInfo(parseInt(r.svLabel.slice(2)));
+        let text = r.label + (r.comment ? ` — ${r.comment}` : svInfo ? ` (${svInfo.label} := ${svInfo.equationText})` : '');
+        if (r.pickupDelay > 0) text += ` (${r.pickupDelay} pickup delay)`;
+        if (r.inputsAtRise) {
+          const sv = svSettings.find(s => s.label === r.svLabel);
+          const dout = sv && sv.dropoutDelay > 0 ? sv.dropoutDelay : null;
+          const unit = dout != null && typeof svDelayMs === 'function' ? svDelayMs(P, dout, freq).unit : '';
+          const doutText = dout == null ? '' : unit === 'seconds' ? `${dout.toFixed(2)} s` : unit === 'cycles' ? `${dout} cyc` : String(dout);
+          // Which of its inputs were no longer true at the trip instant.
+          const own = requirementElements(r.reqs);
+          const dropped = isOnAtTrip ? [...own.pos.filter(n => !isOnAtTrip(n)), ...own.neg.filter(n => isOnAtTrip(n))] : [];
+          text += `. Inputs shown as of when ${r.svLabel} set`;
+          if (dropped.length) text += `; by the trip ${dropped.join(', ')} had dropped out`;
+          if (dout != null) text += `${dropped.length ? ' and' : ';'} ${r.label} was held in by its ${doutText} dropout (${r.svLabel}DO)`;
+        }
+        if (!r.reqs.length) {
+          // Its inputs are all breaker-status / always-true bits: show the equation, no children.
+          const info = svEquationInfo(parseInt(r.svLabel.slice(2)));
+          out.push({ depth, kind: 'supervision', last: r.label === lastArrived,
+                     text: `${text}${info ? ` (${info.label} := ${info.equationText})` : ''}; breaker-status bits only` });
+          continue;
+        }
+        out.push({ depth, kind: 'group', text: text + ':', last: r.label === lastArrived });
+        requirementLines(r.reqs, depth + 1, lastArrived, out, isOnAtTrip);
+      }
+    }
+    return out;
+  }
+
+  const EDGE_OPS =new Set(['R_TRIG', 'F_TRIG', 'R_TRIGGER', 'F_TRIGGER']);
 
   // Pretty-print an AST back to SEL-ish text, for display in explanations (e.g. "blocked by
   // (IN301 AND IN303 AND IN305)").
@@ -949,8 +1242,10 @@ function analyzeCEV(P, prevEvent) {
     const hasOVseq = hasGroundOV || hasNegSeqOV;
     const hasFreq = elements.some(e => /^81D/.test(e));
     const hasROCOF = elements.some(e => /^81R/.test(e));
-    const hasPhaseOC = elements.some(e => /^5[01]P/.test(e) || /^51[ABC]/.test(e) || /^67P/.test(e));
-    const hasGroundOC = elements.some(e => /^5[01]G/.test(e) || /^67G/.test(e));
+    // A 50 element used as a "site is carrying current" check is not overcurrent protection.
+    const hasLoadDet = elements.concat(negElements).some(isLoadDetector);
+    const hasPhaseOC = elements.some(e => (/^5[01]P/.test(e) || /^51[ABC]/.test(e) || /^67P/.test(e)) && !isLoadDetector(e));
+    const hasGroundOC = elements.some(e => (/^5[01]G/.test(e) || /^67G/.test(e)) && !isLoadDetector(e));
     const hasNegSeqOC = elements.some(e => /^50Q/.test(e) || /^51Q/.test(e) || /^67Q/.test(e));
     const hasSag = elements.some(e => /^SAG|^SW[ABC]/.test(e));
     const hasVectorShift = elements.some(e => e === '78VSO' || e === '78VS');
@@ -972,12 +1267,24 @@ function analyzeCEV(P, prevEvent) {
     let family = null; // which derived quantity (if any) best explains this trip beyond I/V magnitude
 
     // Classify based on what elements are actually referenced
-    if ((hasPhaseOC || hasGroundOC) && (hasOVseq || hasOV || hasUV)) {
+    if (hasLoadDet && !hasPhaseOC && !hasGroundOC && !(hasOVseq || hasOV || hasUV) && !hasFreq) {
+      // Only a current-present check is involved — most often "NOT 50P1T": current went away.
+      const lds = [...new Set(elements.concat(negElements).filter(isLoadDetector).map(e => e.replace(/[PT]$/, '')))];
+      const lost = negElements.some(isLoadDetector);
+      causeText = lost ? `Loss of Load Current (${lds.join(', ')} current-present check dropped)` : `Load Current Present (${lds.join(', ')} current-present check)`;
+      causeDetail = (topComment ? topComment + '. ' : '') + `${lds.join(', ')} is set as a current-present check on this relay, not as overcurrent protection`
+        + (lost ? '; the trip came from current falling below it, not from current rising.' : '.');
+    } else if ((hasPhaseOC || hasGroundOC || hasLoadDet) && (hasOVseq || hasOV || hasUV)) {
       // BOTH a current element and a voltage element are live in the resolved logic — this
       // is a combined/supervised condition (typically an AND of both quantities), and titling
       // it by only one family misrepresents the logic and invites the exact misreading where
       // someone assumes the visible voltage dip alone was the cause. Name both.
-      const iPart = hasPhaseOC && hasGroundOC ? 'Phase + Ground Overcurrent' : hasPhaseOC ? 'Phase Overcurrent' : 'Ground Overcurrent';
+      // A current element that only picked up (50P1P, no timed output) next to a voltage element
+      // is supervision ("current present"), not an overcurrent trip. Name it for what it is.
+      const ocTimed = elements.some(e => /^(5[01]|67)[A-Z]*\d*T$/.test(e) && !isLoadDetector(e));
+      const iPart = !hasPhaseOC && !hasGroundOC ? 'Load-Current Supervision'
+                  : !ocTimed ?(hasPhaseOC && hasGroundOC ? 'Phase + Ground Current Pickup' : hasPhaseOC ? 'Phase Current Pickup' : 'Ground Current Pickup')
+                  : hasPhaseOC && hasGroundOC ? 'Phase + Ground Overcurrent' : hasPhaseOC ? 'Phase Overcurrent' : 'Ground Overcurrent';
       const vPart = hasOVseq ? (hasGroundOV && hasNegSeqOV ? 'Zero + Negative Sequence Overvoltage' : hasGroundOV ? 'Zero-Sequence Overvoltage' : 'Negative-Sequence Overvoltage')
                   : hasOV ? 'Overvoltage' : 'Undervoltage';
       causeText = `Combined Condition Trip (${vPart} + ${iPart})`;
@@ -1101,8 +1408,8 @@ function analyzeCEV(P, prevEvent) {
       // Override the generic "Trip via SVxx" wording with a clearer, honest label — this is
       // the single most useful place in the whole tool to say "this isn't a fault" instead of
       // giving a cryptic relay-word name and letting it be misread as one.
-      const posPart = elements.length ? `assertion of ${elements.join(', ')}` : '';
-      const negPart = negElements.length ? `de-assertion of ${negElements.join(', ')}` : '';
+      const posPart = elements.length ? `assertion of ${elements.map(namedInput).join(', ')}` : '';
+      const negPart = negElements.length ? `de-assertion of ${negElements.map(namedInput).join(', ')}` : '';
       const parts = [posPart, negPart].filter(Boolean).join(' and ');
       causeText = `Logic/Status-Driven Trip (via ${label})`;
       causeDetail = `No protection element operated. ${label} was driven by internal logic or status inputs${parts ? ' (' + parts + ')' : ''}, not a measured fault.`;
@@ -1198,7 +1505,13 @@ function analyzeCEV(P, prevEvent) {
     const svMatch = immediateCause.match(/^SV(\d+)T?$/);
     const ocMatch = immediateCause.match(/^(5[01][A-Z]\d*T?)$/);
 
-    if (immediateCauseNegated) {
+    if (immediateCauseNegated && isLoadDetector(immediateCause)) {
+      const base = immediateCause.replace(/[PT]$/, '');
+      causeText = `Loss of Load Current (${base} current-present check dropped)`;
+      causeDetail = `The logic reads NOT ${immediateCause}. ${base} is set as a current-present check on this relay, not overcurrent protection, so this trip came from current falling below its pickup, not rising above it.`;
+      causeChain.push({ label: immediateCause, desc: 'Current-present check dropped (NOT condition)', delay: 0 });
+      resolvedNegElements = [immediateCause];
+    } else if (immediateCauseNegated) {
       causeText = `Loss/De-assertion of ${immediateCause}`;
       causeDetail = `${immediateCause} dropping out drove the trip (logic reads NOT ${immediateCause})`;
       causeChain.push({ label: immediateCause, desc: 'Condition de-asserted (drives result via NOT)', delay: 0 });
@@ -1234,6 +1547,11 @@ function analyzeCEV(P, prevEvent) {
           causeChain.push({ label: step.label + 'T', desc: `Timer: ${step.pickupDelay} cyc (${delayMs}ms)`, delay: 0 });
         }
       }
+    } else if (isLoadDetector(immediateCause)) {
+      const base = immediateCause.replace(/[PT]$/, '');
+      causeText = `Current-Present Check (${base})`;
+      causeDetail = `${immediateCause} asserted. ${base} is set as a current-present check on this relay, not overcurrent protection.`;
+      causeChain.push({ label: immediateCause, desc: 'Current-present check', delay: 0 });
     } else if (ocMatch || /^(51|50|67)/.test(immediateCause)) {
       const elName = immediateCause.replace('T', '');
       const isPhase = /50P|51P|51A|51B|51C|67P/.test(elName);
@@ -1472,7 +1790,115 @@ function analyzeCEV(P, prevEvent) {
         }
       }
 
+      // ── Every condition the trip needed at once ──
+      // Shown whenever the branch that tripped needed two or more real conditions together
+      // (an AND in the trip equation, or inside the SV it went through). When the trip term
+      // itself is an AND of several conditions, the headline is re-derived from all of them:
+      // the bit that happened to arrive last (often a current dropout or a timer) is rarely the
+      // whole story.
+      let requiredConditions = null;
+      if (logicTree) {
+        const reqs = collectRequirements(logicTree);
+        const els = requirementElements(reqs);
+        if (countRequirements(reqs) >= 2 && els.pos.concat(els.neg).some(e => PROT_REQ_RE.test(e))) {
+          const branches = splitTopOr(tripAst);
+          const winningBranch = branches.find(b => astContainsToken(b, equationToken)) || branches[0];
+          const term = astToStr(winningBranch).replace(/^\((.*)\)$/, '$1');
+          const topConditions = reqs.length;
+          requiredConditions = {
+            term, equationName: sourceEquationName, lastArrived: equationToken,
+            lines: requirementLines(reqs, 0, equationToken, [], n => stateAtTripSnapshot.has(n)),
+          };
+          if (topConditions >= 2) {
+            const reclass = classifyCause([...new Set(els.pos)], [], term, allChangedLabels, [...new Set(els.neg)]);
+            if (!reclass.isNonProtection && !/^Protection Trip|^Trip via/.test(reclass.causeText)) {
+              causeText = reclass.causeText;
+              family = reclass.family || family;
+              isNonProtection = false;
+            }
+            const others = reqs.filter(r => (r.label || r.name) !== equationToken).map(r => r.label || r.name).filter(Boolean);
+            causeDetail = `${sourceEquationName} tripped on "${term}": every condition below had to be true at the same moment. `
+              + `${equationToken} arrived last and completed the trip${others.length ? `; ${others.join(', ')} ${others.length === 1 ? 'was' : 'were'} already true` : ''}.`
+              + (isCrossEvent ? ' The condition was already present when this record began.' : '');
+          }
+        }
+      }
+
+      // ── Trip issued into a breaker that was already open ──
+      // A relay that loses control power and comes back up re-evaluates its logic from scratch.
+      // Pole-discordance style terms ("LT01 AND NOT (IN301 AND IN303 AND IN305)") then read true
+      // because the poles are ALREADY open, and the relay issues a fresh TRIP into an open
+      // breaker. That record looks like a trip, but the real opening happened earlier and is not
+      // in it. Reading it as "the relay tripped the site" gets the event backwards, so say so in
+      // the headline rather than in a side flag.
+      let alreadyOpenTrip = null;
+      {
+        const labels = P.digitalLabels || [];
+        const bkr = ['52A3P', '52A'].find(l => labels.includes(l));
+        const init = new Set(P.initialDigitalState || []);
+        const upToTrip = digitalTransitions.slice(0, tripIdx + 1);
+        const everOnBefore = name => init.has(name) || upToTrip.some(t => t.changes.some(c => c.label === name && c.asserted));
+        const phaseI = A.cursorData && A.cursorData.current.maxPhaseI;
+        const tripSample = tripTransition.analogSampleIdx ?? 0;
+        let peakSec = null;
+        if (phaseI && phaseI.length > cyc) {
+          const w = phaseI.slice(cyc, Math.max(cyc + 1, tripSample + 1)).filter(isFinite);
+          if (w.length) peakSec = (iDataIsPrimary ? Math.max(...w) / CTR : Math.max(...w));
+        }
+        if (bkr && !everOnBefore(bkr) && peakSec != null && peakSec < 0.1) {
+          const firstOn = name => { const i = digitalTransitions.findIndex(t => t.changes.some(c => c.label === name && c.asserted)); return i; };
+          const relayEnRow = labels.includes('RELAY_EN') && !init.has('RELAY_EN') ? firstOn('RELAY_EN') : -1;
+          const statusUnset = labels.includes('52A') && labels.includes('52B') && !init.has('52A') && !init.has('52B');
+          const powerUp = (relayEnRow >= 0 && relayEnRow <= tripIdx + 1) || statusUnset;
+          // Inputs read under NOT that sat off for the whole record — the "already open" evidence.
+          const heldOff = (negElements || []).filter(ne => !init.has(ne) && !digitalTransitions.some(t => t.changes.some(c => c.label === ne)));
+          const svm = equationToken.match(/^SV(\d+)T?$/);
+          const info = svm ? svEquationInfo(parseInt(svm[1])) : null;
+          alreadyOpenTrip = { powerUp, relayEnRow, statusUnset, heldOff, breakerBit: bkr, peakSec };
+          // A power-up trip is all about the logic coming up; otherwise keep what the element was
+          // (a later record in a trip sequence: the undervoltage is real, the breaker is just open).
+          causeText = powerUp ? `Trip Issued at Relay Power-Up: Breaker Already Open (via ${equationToken})`
+            : isNonProtection ? `Trip Issued Into an Already-Open Breaker (via ${equationToken})`
+            : `${causeText}: Breaker Already Open`;
+          // Two short paragraphs: what happened, then why this logic fired. The input-by-input
+          // states go in the "needed together" list below the detail, not in a long sentence.
+          const svName = info ? info.label : equationToken;
+          const closedContacts = heldOff.filter(n => /closed-status/.test(inputMeaning(n)?.short || ''));
+          const polesOpen = closedContacts.length > 0 && closedContacts.length === heldOff.length;
+          const what = powerUp
+            ? `The breaker was already open before this record started, and the relay was powering back up`
+              + (relayEnRow >= 0 || statusUnset ? ` (${[relayEnRow >= 0 ? 'RELAY_EN turned on inside this record' : '', statusUnset ? '52A and 52B were both still off at the first row' : ''].filter(Boolean).join('; ')})` : '')
+              + `. As its logic came up, ${svName} saw ${polesOpen ? 'the open poles' : 'the breaker open'} and sent a TRIP.`
+            : `The breaker was already open when this trip was issued: ${bkr} never read closed in this record.`;
+          const nothing = `This trip opened nothing; no current flowed (peak ${peakSec.toFixed(3)} A sec). The trip that actually opened the breaker happened earlier and is not in this record. Check the previous event and the SER.`;
+          let why = '';
+          if (info && polesOpen) {
+            const lts = [...new Set(tokenizeEq(info.equationText).filter(t => /^LT\d+$/.test(t) && stateAtTripSnapshot.has(t)))]
+              .map(t => { const lm = (inputMeaning(t)?.short || '').match(/^latch: set = (.*?)(?:,|$)/); return lm ? `${t} is on (${lm[1]})` : `${t} is on`; });
+            why = `Why ${svName} trips: it trips whenever any pole is not reading closed${lts.length ? ` while ${lts.join(' and ')}` : ''}. That catches a real pole mismatch, but it also fires every time the relay starts up with the breaker open. Here all ${closedContacts.length === 3 ? 'three' : closedContacts.length} pole-closed inputs were off for the whole record. With the breaker closed they would have been on, and ${svName} would not have tripped.`;
+          } else if (info && heldOff.length) {
+            why = `Why ${svName} trips: ${info.label} := ${info.equationText}. It read true because ${heldOff.map(namedInput).join(', ')} stayed off for the whole record; see the list below.`;
+          }
+          // A real element on an already-open breaker keeps its own explanation first.
+          const keepOriginal = !powerUp && !isNonProtection;
+          causeDetail = [keepOriginal ? causeDetail : '', what + ' ' + nothing, why].filter(Boolean).join('<br><br>');
+          // The input-by-input states, in the same list combined trips use.
+          if (!requiredConditions && logicTree) {
+            const reqs = collectRequirements(logicTree);
+            if (reqs.length) {
+              const branches = splitTopOr(tripAst);
+              const wb = branches.find(b => astContainsToken(b, equationToken)) || branches[0];
+              requiredConditions = { term: astToStr(wb).replace(/^\((.*)\)$/, '$1'), equationName: sourceEquationName, lastArrived: equationToken,
+                                     lines: requirementLines(reqs, 0, equationToken, [], n => stateAtTripSnapshot.has(n)) };
+            }
+          }
+          if (powerUp || isNonProtection) { isNonProtection = true; family = null; }
+        }
+      }
+
       A.tripCause = {
+        alreadyOpenTrip,
+        requiredConditions,
         causeText, causeDetail, immediateCause, causeChain, tripTransition,
         crossEvent: isCrossEvent, family, isNonProtection, negElements: negElements || [],
         negElementsNeverTransitioned: neverTransitioned,
@@ -2087,7 +2513,7 @@ function analyzeCEV(P, prevEvent) {
       // close-attempt finding for the same trip.
       const closeExplainsThisTrip = !!(A.closeAttempt && A.closeAttempt._tripTransitionRef === cause.tripTransition
         && A.closeAttempt.pickupBeforeFullyClosed);
-      if (!closedBeforeTrip && smallCurrent && !closeExplainsThisTrip) {
+      if (!closedBeforeTrip && smallCurrent && !closeExplainsThisTrip && !cause.alreadyOpenTrip) { // the headline already says it
         A.investigationFlags.push({
           severity: 'high',
           title: 'Breaker Was Already Open — Not a Fault Interruption',
