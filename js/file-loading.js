@@ -136,15 +136,58 @@ function pickBestMatch(cfgName, candidates) {
   return candidates[0];
 }
 
+// Attach parsed SER exports to CEV events: same FID, else same site name (RID), else the only SER.
+function attachSer(events, serFiles) {
+  for (const r of events) {
+    if (r.parsed.format === 'form6' || r.parsed.format === 'sel851' || !r.analysis) continue;
+    const fid = String(r.parsed.fid || '').trim();
+    const rid = String((r.parsed.settings && r.parsed.settings.RID) || '').trim().toUpperCase();
+    const S = serFiles.find(s => /^SEL-/i.test(fid) && s.fid === fid && (!rid || !s.site || s.site.toUpperCase() === rid))
+      || serFiles.find(s => rid && s.site && s.site.toUpperCase() === rid)
+      || (serFiles.length === 1 ? serFiles[0] : null);
+    if (S) { try { r.analysis.ser = analyzeSER(S, r.parsed); } catch (e) { console.error('SER analysis failed', e); } }
+  }
+}
+
+// "Choose it here" link in the SV28 Get-the-SER prompt.
+function pickSerFile() {
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = '.txt,.TXT';
+  inp.addEventListener('change', () => { if (inp.files.length) processFiles(inp.files); });
+  inp.click();
+}
+
 function processFiles(files) {
   const fileArray = Array.from(files);
+  const prevLoaded = typeof LOADED_FILES !== 'undefined' ? LOADED_FILES : [];
   const results = [];
   const errors = [];
+  const serFiles = [];   // parsed QuickSet SER exports (analyze-ser.js)
   // Kept as-loaded so "Report a bug" can bundle the exact files the user dropped.
   LOADED_FILES = fileArray;
   LOAD_ERRORS = errors;
 
   const finish = () => {
+    if (results.length === 0 && serFiles.length && typeof ALL_EVENTS !== 'undefined' && ALL_EVENTS && ALL_EVENTS.length &&
+        document.getElementById('analysis-screen').style.display === 'block') {
+      // SER dropped onto events already open: attach it to them instead of starting over.
+      LOADED_FILES = (prevLoaded || []).concat(fileArray);
+      attachSer(ALL_EVENTS, serFiles);
+      selectEvent(CURRENT_IDX);
+      if (typeof siteNotesOnEventsLoaded === 'function') siteNotesOnEventsLoaded();   // sends the SER's relay clock
+      return;
+    }
+    if (results.length === 0 && serFiles.length) {
+      // SER on its own: no waveform to show, so give the SER reading on the upload screen.
+      const R = analyzeSER(serFiles[0], null);
+      const box = document.getElementById('errorMsg');
+      box.innerHTML = `<div style="text-align:left;">
+        <div style="margin-bottom:8px;opacity:.8;">${serFiles[0].fileName.replace(/</g, '&lt;')} (${(R.site || 'SER').replace(/</g, '&lt;')}, ${serFiles[0].rows.length} rows, ${R.trips.length} trip${R.trips.length === 1 ? '' : 's'})</div>
+        ${buildSerBlock({ ser: R })}
+        <div style="opacity:.8;">Drop the CEV with this SER to see the waveforms and trace the trip through the relay's settings.</div></div>`;
+      box.style.display = 'block';
+      return;
+    }
     if (results.length === 0) {
       document.getElementById('errorReportLink').style.display = 'block';
       document.getElementById('errorMsg').textContent = 'Failed to parse file(s): ' + errors.join('; ');
@@ -165,6 +208,9 @@ function processFiles(files) {
     }
 
     reconcileVnomAcrossEvents(results);
+
+    // SER exports dropped alongside: attach the one from the same relay to each CEV.
+    if (serFiles.length) attachSer(results, serFiles);
 
     ALL_EVENTS = results;
     CURRENT_IDX = 0;
@@ -282,6 +328,8 @@ function processFiles(files) {
         return;
       } else {
         const text = await readFileAsText(file);
+        // A QuickSet SER export (.txt): kept aside and attached to the CEVs in finish().
+        if (typeof isSerText === 'function' && isSerText(text)) { serFiles.push(parseSER(text, file.name, file.lastModified)); return; }
         const parsed = parseCEV(text, file.name);
         results.push({ parsed, fileName: file.name });
       }

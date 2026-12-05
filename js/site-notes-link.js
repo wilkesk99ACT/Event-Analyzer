@@ -272,8 +272,24 @@ async function snSendPending() {
     items.push(it);
     sentNow.push(i);
   }
+  // A SER loaded with the event gives the relay's clock (header time vs when the .txt was
+  // saved). Send it as a clock-only item: Site Notes keeps it as the site's relay clock
+  // reading, the same as one read by Get-RelayCevs, and shows trips on our clock beside it.
+  const clockKeys = [];
+  for (let i = 0; i < ALL_EVENTS.length; i++) {
+    const r = SN.results[i], evt = ALL_EVENTS[i];
+    const R = evt.analysis && evt.analysis.ser;
+    if (!r || !r.match || !r.match.site || r.match.confirm || !R || !R.clock) continue;
+    const key = 'clock:' + r.match.site.id + ':' + R.clock.checked;
+    if (SN.sent[key] || clockKeys.some(k => k.key === key)) { evt.analysis.serClockSent = true; continue; }
+    items.push({ siteId: r.match.site.id, siteName: r.match.site.name, from: 'Analyzer', added: new Date().toISOString(),
+                 clockOnly: true, clockReads: R.clock.reads, clockDate: R.clock.date, clockChecked: R.clock.checked,
+                 entry: 'SER ' + R.fileName, clockSource: 'from the SER export header (' + R.fileName + '), saved ' + new Date(R.clock.checked).toLocaleString() });
+    clockKeys.push({ key, evt, site: r.match.site.id });
+  }
   if (!items.length) return;
   const name = await snWriteInbox(items);
+  for (const c of clockKeys) { SN.sent[c.key] = { t: new Date().toISOString(), site: c.site, file: name }; c.evt.analysis.serClockSent = true; }
   const t = new Date().toISOString();
   for (const i of sentNow) {
     const r = SN.results[i];

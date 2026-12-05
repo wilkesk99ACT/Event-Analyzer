@@ -201,6 +201,8 @@ function renderBanner() {
             ${cause.crossEvent ? '<div style="display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:4px;background:var(--yellow-dim);color:var(--yellow);font-size:11px;font-weight:600;margin-bottom:10px;border:1px solid #5c4506"><span>🔗</span> CROSS-EVENT: Condition started in a prior event record</div>' : ''}
             <p style="color:${cause.isEventReport ? '#bfdbfe' : '#fecaca'};font-size:13px;margin-bottom:${cause.requiredConditions ? 8 : 16}px;line-height:1.6;">${cause.causeDetail}</p>
             ${buildRequiredConditionsBlock(cause)}
+            ${typeof buildSerBlock === 'function' ? buildSerBlock(ANALYSIS) : ''}
+            ${typeof buildSerPromptBlock === 'function' ? buildSerPromptBlock(PARSED, ANALYSIS) : ''}
           </div>
           ${buildBannerSideNotes(PARSED, ANALYSIS)}
         </div>
