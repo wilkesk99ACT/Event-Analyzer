@@ -228,6 +228,7 @@ function rsSimulate(P, K, base, command, opts) {
   let lastChange = 0;
   const closeOuts = new Set(K.outs.filter(o => o.ast && ctDependsOn(P, o.text, [K.closeBit])
     && ctOutputRole(P, { name: o.label, eq: o.raw }, ctDirectlyNames(o.text, [K.closeBit])) === 'close').map(o => o.label));
+  const is651R = P.format === 'sel651r' || /651R/i.test(`${P.fid || ''} ${P.device || ''}`);
 
   for (let step = 1; step <= stopAt; step++) {
     const tMs = step * dt;
@@ -296,6 +297,11 @@ function rsSimulate(P, K, base, command, opts) {
     }
     S.set(K.closeBit, closeOn);
     S.set(K.cfBit, cfPulse);
+    // SEL-651R: CLOSE3P drives the recloser's close actuator itself; there is no OUT contact.
+    if (!closeOuts.size && is651R && closeOn && res.closeOutAt == null) {
+      res.closeOutAt = step;
+      if (K.bkrBit) bkrCloseDue = step + Math.ceil(RS_BREAKER_CLOSE_MS / dt);
+    }
     // Event report.
     if (K.er && K.er.ast && res.er == null && rsEval(K.er.ast, S, P1, P2, K.er.cmp, fit)) {
       res.er = step;

@@ -512,11 +512,21 @@ function fpPresentState(F, P, A) {
   const rot = (c, deg) => { const r = deg * Math.PI / 180; return { re: c.re * Math.cos(r) - c.im * Math.sin(r), im: c.re * Math.sin(r) + c.im * Math.cos(r) }; };
   const abs = (c) => Math.hypot(c.re, c.im);
   const sub = (a, b) => ({ re: a.re - b.re, im: a.im - b.im });
+  // Phase rotation: PHROT := ACB swaps positive and negative sequence. Without the setting,
+  // read it off the voltage angles (B lagging A by ~120° = ABC, leading = ACB).
+  let acb = /ACB/i.test(String(gs('PHROT') || ''));
+  if (!gs('PHROT')) {
+    for (const T of ['Z', 'Y']) {
+      const a = val(`VA${T}_ANG`), b = val(`VB${T}_ANG`), m = val(`VA${T}`), n = val(`VB${T}`);
+      if (a == null || b == null || !(m > 0.2) || !(n > 0.2)) continue;
+      acb = ((b - a) % 360 + 360) % 360 < 180; break;
+    }
+  }
   const seq = (o, a, b, c) => {          // a, b, c phasors in secondary units
     o.ab = abs(sub(a, b)); o.bc = abs(sub(b, c)); o.ca = abs(sub(c, a));
     o.zero = abs(add(a, b, c));            // 3V0 / 3I0
-    o.pos = abs(add(a, rot(b, 120), rot(c, 240))) / 3;
-    o.neg = abs(add(a, rot(b, 240), rot(c, 120))) / 3;
+    const p = abs(add(a, rot(b, 120), rot(c, 240))) / 3, q = abs(add(a, rot(b, 240), rot(c, 120))) / 3;
+    o.pos = acb ? q : p; o.neg = acb ? p : q;
   };
   if (F.model === 'SEL-651R') {
     for (const T of ['Y', 'Z']) {
@@ -526,7 +536,8 @@ function fpPresentState(F, P, A) {
       if (Object.keys(p).length < 3) continue;
       const o = V[T];
       for (const L of 'ABC') o[L] = abs(p[L]);
-      seq(o, p.A, p.B, p.C);
+      // Sequence quantities need the angles; without them (all taken as 0°) V1 would read ~0.
+      if ('ABC'.split('').every(L => val(`V${L}${T}_ANG`) != null)) seq(o, p.A, p.B, p.C);
     }
   } else {
     const o = V.Y;
@@ -588,9 +599,13 @@ function fpPresentState(F, P, A) {
   }
   if (breaker != null) derive('3PO', !breaker, 'breaker open per the faceplate');
   const b81 = num(gs('27B81P')), freq = val('FREQ');
-  const vb = V.Y.pos != null ? V.Y.pos : V.Y.minPhase;
+  // Frequency is tracked on the live terminal (with the recloser open the site side reads 0
+  // while the meter still shows a frequency), so supervise with the larger V1 of Y and Z.
+  const lvl1 = (o) => (o.pos != null ? o.pos : o.minPhase != null ? o.minPhase : -1);
+  const vt = lvl1(V.Z) > lvl1(V.Y) ? V.Z : V.Y;
+  const vb = vt.pos != null ? vt.pos : vt.minPhase;
   const blk = b81 != null && vb != null ? vb < b81 : null;
-  derive('27B81', blk, b81 != null && vb != null ? `${V.Y.pos != null ? 'V1' : 'lowest phase'} ${vb.toFixed(1)} V vs 27B81P ${b81} V` : '');
+  derive('27B81', blk, b81 != null && vb != null ? `${vt.pos != null ? 'V1' : 'lowest phase'}${vt === V.Z ? ' (Z)' : ''} ${vb.toFixed(1)} V vs 27B81P ${b81} V` : '');
   if (blk != null) derive('FREQOK', !blk && freq != null && freq > 40 && freq < 70, blk ? 'frequency blocked by 27B81 (voltage too low)' : 'voltage above 27B81P');
   if (freq != null && blk != null) {
     for (let i = 1; i <= 6; i++) {
@@ -614,14 +629,28 @@ function fpPresentState(F, P, A) {
 // ── Voltage now vs the relay's voltage settings, in primary kV per phase (phase-to-neutral) ──
 // What the FO note states: "Utility voltage has returned to ~14.0 kV per phase. Relay settings
 // show nominal voltage is ~13.2 kV with level 1 undervoltage at … and overvoltage at …".
-function fpPhaseKV(F) {
+function fpPhaseKV(F, pref) {
   const M = (F && F.meter) || {};
   const g = (k) => (M[k] && M[k].v != null && Number.isFinite(M[k].v) ? M[k].v : null);
   const avg = (a) => a.reduce((s, x) => s + x, 0) / a.length;
   if (F.model === 'SEL-651R') {
-    const v = ['VAY', 'VBY', 'VCY'].map(g);
-    if (v.some(x => x == null)) return null;
-    return { kv: avg(v), min: Math.min(...v), max: Math.max(...v), basis: 'phase-to-neutral (Y terminal)' };
+    // Two sets of PTs, one each side of the recloser. With the recloser open the site side reads
+    // ~0 and only the utility side is live; once it closes both read the same. So the utility
+    // voltage is the live side when one side is dead, else the protection terminal (pref).
+    const T = {};
+    for (const t of ['Y', 'Z']) {
+      const v = ['A', 'B', 'C'].map(p => g(`V${p}${t}`));
+      if (v.every(x => x != null)) T[t] = { kv: avg(v), min: Math.min(...v), max: Math.max(...v) };
+    }
+    if (!T.Y && !T.Z) return null;
+    const dead = (a, b) => a && b && a.kv < 0.2 * b.kv && b.kv > 0.5;
+    let t = T.Y && T.Z ? (dead(T.Y, T.Z) ? 'Z' : dead(T.Z, T.Y) ? 'Y' : (pref === 'Z' ? 'Z' : 'Y')) : (T.Y ? 'Y' : 'Z');
+    const o = t === 'Y' ? 'Z' : 'Y';
+    const deadSide = T[o] && dead(T[o], T[t]) ? o : null;
+    return Object.assign({}, T[t], {
+      term: t, other: T[o] ? Object.assign({ term: o }, T[o]) : null, deadSide,
+      basis: `phase-to-neutral, ${t} terminal` + (deadSide ? ` (live side; ${o} terminal reads ~${T[o].kv.toFixed(1)} kV, recloser open)` : ''),
+    });
   }
   const pn = ['VA', 'VB', 'VC'].map(g);
   if (pn.every(x => x != null)) return { kv: avg(pn) / 1000, min: Math.min(...pn) / 1000, max: Math.max(...pn) / 1000, basis: 'phase-to-neutral' };
@@ -636,24 +665,48 @@ function fpVoltageSettings(P, A) {
   const gs = (n) => { const v = typeof ctSetting === 'function' ? ctSetting(P, n) : null; return v != null ? v : S[n]; };
   const num = (x) => { const v = parseFloat(x); return Number.isFinite(v) && v > 0 ? v : null; };
   const CD = A.cursorData || {};
-  const ptr = num(gs('PTRY')) || num(gs('PTR')) || num(CD.PTRY);
-  if (!ptr) return null;
   const is751 = /751/.test(String(P.fid || '')) || (A.voltageRows || []).some(r => /^(27|59)P\d$/.test(r.element));
+  // The protection terminal: 651R sites put their UV/OV trip on whichever side faces the
+  // utility (Y at some, Z at others). Count the 27/59 bits each terminal has in the logic.
+  let term = 'Y';
+  if (!is751) {
+    const n = { Y: 0, Z: 0 };
+    const logic = Object.values(S).filter(v => typeof v === 'string').join('\n') + '\n' +
+      JSON.stringify([P.svSettings || [], P.latchSettings || []]);
+    for (const m of logic.matchAll(/\b(?:3P)?(?:27|59)([YZ])[A-Z]*\d?\b/g)) n[m[1]]++;
+    const has = (t) => (A.voltageRows || []).some(r => (r.term || 'Y') === t);
+    if (n.Z > n.Y && has('Z')) term = 'Z';
+    else if (!has('Y') && has('Z')) term = 'Z';
+  }
+  const ptr = term === 'Z' ? (num(gs('PTRZ')) || num(CD.PTRZ) || num(gs('PTRY')) || num(gs('PTR')))
+                           : (num(gs('PTRY')) || num(gs('PTR')) || num(CD.PTRY));
+  if (!ptr) return null;
   const phaseK = ['minPhase', 'maxPhase', 'A', 'B', 'C'], ppK = ['minPP', 'maxPP', 'ab', 'bc', 'ca'];
-  const rows = (A.voltageRows || []).filter(r => (r.term || 'Y') === 'Y');
+  const rows = (A.voltageRows || []).filter(r => (r.term || 'Y') === term);
   const lvl = (r) => { const m = /(\d)$/.exec(r.element); return m ? +m[1] : 9; };
+  const vnom = num(gs('VNOM'));
+  // VNOM: phase-to-phase on the 751, phase-to-neutral on the 651R. nomSec(kind) in the same
+  // basis as a row's pickup.
+  const nomSec = (pp) => vnom == null ? null : is751 ? (pp ? vnom : vnom / Math.sqrt(3)) : (pp ? vnom * Math.sqrt(3) : vnom);
+  // The element that trips first on each side of nominal: the highest UV pickup below nominal,
+  // the lowest OV pickup above it. (Level 1 isn't always it: a 651R may use 59Z1 below nominal
+  // as a live-line check and 27Z3 above nominal as a healthy-voltage ceiling.) Without VNOM, the
+  // lowest level.
   const pick = (type) => {
     for (const [kinds, f, how] of [[phaseK, 1, 'phase'], [ppK, 1 / Math.sqrt(3), 'phase-to-phase']]) {
-      const c = rows.filter(r => r.type === type && kinds.includes(r.kind)).sort((a, b) => lvl(a) - lvl(b) || (type === 'UV' ? b.pickup - a.pickup : a.pickup - b.pickup))[0];
-      if (c) return { element: c.element, level: lvl(c), kv: c.pickup * ptr * f / 1000, sec: c.pickup, how };
+      const nom = nomSec(how !== 'phase');
+      let c = rows.filter(r => r.type === type && kinds.includes(r.kind));
+      if (nom != null) {
+        const side = c.filter(r => (type === 'UV' ? r.pickup < nom : r.pickup > nom));
+        c = side.sort((a, b) => (type === 'UV' ? b.pickup - a.pickup : a.pickup - b.pickup) || lvl(a) - lvl(b));
+      } else c.sort((a, b) => lvl(a) - lvl(b) || (type === 'UV' ? b.pickup - a.pickup : a.pickup - b.pickup));
+      if (c[0]) return { element: c[0].element, level: lvl(c[0]), kv: c[0].pickup * ptr * f / 1000, sec: c[0].pickup, how };
     }
     return null;
   };
-  const vnom = num(gs('VNOM'));
-  // VNOM: phase-to-phase on the 751, phase-to-neutral on the 651R.
   let nomKV = vnom ? vnom * ptr / 1000 / (is751 ? Math.sqrt(3) : 1) : null;
   if (nomKV != null && (nomKV < 1 || nomKV > 100)) nomKV = null;
-  return { nomKV, uv: pick('UV'), ov: pick('OV'), ptr };
+  return { nomKV, uv: pick('UV'), ov: pick('OV'), ptr, term: is751 ? null : term };
 }
 
 // Which faceplate goes with which record: same site name (file name vs the relay's RID), same
@@ -662,7 +715,7 @@ function fpNorm(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, 
 function fpFaceplateFor(r, faceplates, single) {
   const P = r.parsed;
   const rid = fpNorm(P.settings && (P.settings.RID || P.settings.TID));
-  const fid = String(P.fid || '').toUpperCase();
+  const fid = `${P.fid || ''} ${P.device || ''}`.toUpperCase();   // 651R files: "FID" + "FID=SEL-651R-…"
   const model = /651R/.test(fid) ? 'SEL-651R' : /751/.test(fid) ? 'SEL-751' : null;
   const ok = faceplates.filter(F => !model || !F.model || F.model === model);
   const named = ok.filter(F => { const s = fpNorm(F.site); return s.length >= 3 && rid && (rid.includes(s) || s.includes(rid)); });
@@ -679,7 +732,8 @@ function attachFaceplates(events, faceplates) {
     const A = r.analysis;
     try {
       const st = fpPresentState(F, r.parsed, A);
-      A.faceplate = { F, st, kv: fpPhaseKV(F), vs: fpVoltageSettings(r.parsed, A) };
+      const vs = fpVoltageSettings(r.parsed, A);
+      A.faceplate = { F, st, kv: fpPhaseKV(F, vs && vs.term), vs };
       const evMs = typeof getTimestampMs === 'function' ? getTimestampMs(r.parsed.timestamp) : null;
       if (F.capturedAt && evMs && F.capturedAt < evMs) st.notes.unshift('The faceplate was captured before this event; it shows conditions from before the record, not after.');
       if (typeof analyzeCloseReadiness === 'function') {
@@ -721,7 +775,10 @@ function fpVoltLine(X) {
   const low = V.uv && K.min <= V.uv.kv, high = V.ov && K.max >= V.ov.kv;
   const c = low || high ? 'var(--red)' : 'var(--green)';
   const lim = [V.uv && `${V.uv.element} ${V.uv.kv.toFixed(1)} kV`, V.ov && `${V.ov.element} ${V.ov.kv.toFixed(1)} kV`].filter(Boolean).join(' / ');
-  return `<div style="margin-top:3px;"><b style="color:${c};">~${K.kv.toFixed(1)} kV per phase</b> (${K.min.toFixed(2)}–${K.max.toFixed(2)}) — ${low ? 'at or below the undervoltage pickup' : high ? 'at or above the overvoltage pickup' : 'within the voltage pickups'}: ${fpEsc(lim)}${V.nomKV ? `, nominal ~${V.nomKV.toFixed(1)} kV` : ''}.</div>`;
+  const side = K.term ? ` on ${K.term}${K.deadSide ? ' (utility side)' : ''}` : '';
+  const dead = K.deadSide ? `<div style="color:var(--text-dim);">${K.deadSide} terminal (site side) reads ~${K.other.kv.toFixed(1)} kV with the recloser open, as expected; it follows ${K.term} once the recloser closes.</div>` : '';
+  const prot = V.term && K.term && V.term !== K.term && !K.deadSide ? ` (pickups are on the ${V.term} terminal)` : '';
+  return `<div style="margin-top:3px;"><b style="color:${c};">~${K.kv.toFixed(1)} kV per phase${side}</b> (${K.min.toFixed(2)}–${K.max.toFixed(2)}) — ${low ? 'at or below the undervoltage pickup' : high ? 'at or above the overvoltage pickup' : 'within the voltage pickups'}: ${fpEsc(lim)}${V.nomKV ? `, nominal ~${V.nomKV.toFixed(1)} kV` : ''}${prot}.</div>${dead}`;
 }
 // Small block under the headline.
 function buildFaceplateBlock(A) {
