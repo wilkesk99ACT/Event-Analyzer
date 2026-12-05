@@ -138,7 +138,7 @@ function ctState(P, name, idx) {
   if (/^[01]$/.test(name)) return { state: name === '1', known: true };
   return bitStateAtAnalogIdx(P, name, idx);
 }
-function ctRecorded(P, name) { return (P.digitalLabels || []).includes(name); }
+function ctRecorded(P, name) { return hasDigitalLabel(P, name); }
 
 // Value of a node at one instant. A bit the record does not carry but that an SV or latch
 // setting defines is computed from its own equation, so a chain through an unrecorded SV still

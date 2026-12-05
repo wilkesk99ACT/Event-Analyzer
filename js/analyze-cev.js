@@ -2277,7 +2277,13 @@ function analyzeCEV(P, prevEvent) {
     const ctv = A.closeTrace && A.closeTrace.verdict;
     // Breaker open at the end of the record and no close in progress: would a close sent now
     // succeed? Runs the relay's close logic forward from the last sample.
-    A.closeReadiness = (typeof analyzeCloseReadiness === 'function')
+    // Only for records without a trip (a TRIG snapshot or an ER-only record). Right after a
+    // trip, the trip conditions are still in the last sample, so a close is expected to fail
+    // and the answer says nothing about present conditions. The banner instead asks for a
+    // triggered event taken now (Kaleb, 12/05).
+    const crHadTrip = !!(A.tripCause && !A.tripCause.isEventReport);
+    A.closeReadinessSkipped = crHadTrip ? 'trip' : null;
+    A.closeReadiness = (!crHadTrip && typeof analyzeCloseReadiness === 'function')
       ? (() => { try { return analyzeCloseReadiness(P, A); } catch (e) { console.warn('close readiness failed', e); return null; } })()
       : null;
 

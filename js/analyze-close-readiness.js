@@ -161,21 +161,24 @@ function rsSimulate(P, K, base, command, opts) {
   // Consistency: each equation, evaluated on the present state, must reproduce what the relay
   // recorded for it. If it does not (an analog comparison, a math variable, a bit this file
   // does not carry), that bit is held at its recorded value instead of recomputed.
+  // With present conditions laid over the record (a faceplate capture), the check still runs
+  // on the record's own state (opts.fitBase): that is where the equations can be tested.
+  const FB = opts.fitBase || S;
   const fitCheck = (label, eq) => {
     if (!eq || !eq.ast || !recorded.has(label)) return;
-    const want = !!base.get(label);
+    const want = !!FB.get(label);
     const cmpKeys = Object.keys(eq.cmp || {});
-    if (rsEval(eq.ast, S, S, S, eq.cmp, fit) === want) return;
+    if (rsEval(eq.ast, FB, FB, FB, eq.cmp, fit) === want) return;
     if (cmpKeys.length) {
       cmpKeys.forEach(k => { fit[k] = true; });
-      if (rsEval(eq.ast, S, S, S, eq.cmp, fit) === want) return;
+      if (rsEval(eq.ast, FB, FB, FB, eq.cmp, fit) === want) return;
       cmpKeys.forEach(k => { delete fit[k]; });
     }
     frozen.add(label);
-    notes.push(`${label} held at its recorded state (${want ? 'on' : 'off'}); its equation (${eq.text}) does not match the recorded bits.`);
+    notes.push(`${label} held at its ${opts.fitBase ? 'present' : 'recorded'} state (${S.get(label) ? 'on' : 'off'}); its equation (${eq.text}) does not match the recorded bits.`);
   };
   K.svs.forEach(sv => fitCheck(sv.label, sv));
-  if (K.tr && K.tr.ast && !base.get(K.tripBit) && rsEval(K.tr.ast, S, S, S, K.tr.cmp, fit)) {
+  if (K.tr && K.tr.ast && !FB.get(K.tripBit) && rsEval(K.tr.ast, FB, FB, FB, K.tr.cmp, fit)) {
     frozen.add(K.tripBit);
     notes.push(`${K.trName} reads true but ${K.tripBit} is off; ${K.tripBit} held off.`);
   }
@@ -193,10 +196,27 @@ function rsSimulate(P, K, base, command, opts) {
 
   const trans = [];
   const labels = new Set(recorded);
-  const record = (step, before) => {
-    const changes = [];
-    for (const [k, v] of S) if (!!v !== !!before.get(k)) { changes.push({ label: k, asserted: !!v }); labels.add(k); }
-    if (changes.length) trans.push({ analogSampleIdx: step, changes });
+  // Change tracking. S holds ~1,200 bits on some relays; copying it two or three times every
+  // ~4 ms step cost far more than the equations themselves (Banner 751, 12/05). Each step
+  // instead notes the bits it wrote and their value at the start of the step; the change list
+  // and the previous-interval states P1/P2 are updated from that alone. `order` keeps the
+  // change list in S's own key order, as a full scan would give it.
+  const order = new Map();
+  for (const k of S.keys()) order.set(k, order.size);
+  const mapSet = Map.prototype.set;
+  let dirty = new Map(), lastDirty = [];
+  S.set = function (k, v) {
+    if (!dirty.has(k)) dirty.set(k, this.get(k));
+    if (!order.has(k)) order.set(k, order.size);
+    return mapSet.call(this, k, v);
+  };
+  const record = (step) => {
+    const changed = [];
+    for (const [k, was] of dirty) if (!!S.get(k) !== !!was) changed.push(k);
+    if (!changed.length) return;
+    changed.sort((a, b) => order.get(a) - order.get(b));
+    const changes = changed.map(k => { labels.add(k); return { label: k, asserted: !!S.get(k) }; });
+    trans.push({ analogSampleIdx: step, changes });
   };
 
   let closeOn = !!S.get(K.closeBit);
@@ -205,11 +225,11 @@ function rsSimulate(P, K, base, command, opts) {
   const res = { clRose: null, closeRose: null, closeFell: null, cf: null, er: null, erTerm: null, bkrClosed: null, tripAt: null, tripBranch: null, closeOutAt: null, steps: 0 };
   let bkrCloseDue = null;
   let stopAt = maxSteps;
+  let lastChange = 0;
   const closeOuts = new Set(K.outs.filter(o => o.ast && ctDependsOn(P, o.text, [K.closeBit])
     && ctOutputRole(P, { name: o.label, eq: o.raw }, ctDirectlyNames(o.text, [K.closeBit])) === 'close').map(o => o.label));
 
   for (let step = 1; step <= stopAt; step++) {
-    const before = new Map(S);
     const tMs = step * dt;
     // The command: one processing interval.
     S.set(command, step === 1);
@@ -282,18 +302,54 @@ function rsSimulate(P, K, base, command, opts) {
       const br = llgFlatten(K.er.ast, 'OR').find(b => rsEval(b, S, P1, P2, K.er.cmp, fit));
       res.erTerm = br ? rcAstText(br, null) : null;
     }
-    record(step, before);
-    P2 = P1; P1 = new Map(S);
+    record(step);
+    // P2 becomes the old P1 (they differ only where last step wrote), then P1 becomes S.
+    for (const k of lastDirty) mapSet.call(P2, k, P1.get(k));
+    for (const k of dirty.keys()) mapSet.call(P1, k, S.get(k));
+    lastDirty = [...dirty.keys()];
+    dirty = new Map();
     res.steps = step;
+    if (trans.length && trans[trans.length - 1].analogSampleIdx === step) lastChange = step;
     // Nothing left to happen: the close request is over and nothing is timing.
-    if (!closeOn && res.closeRose != null && res.bkrClosed == null && bkrCloseDue == null && step > (res.closeFell ? res.closeFell.step + 8 : 0)) break;
+    const settling = !closeOn && res.closeRose != null && res.bkrClosed == null && bkrCloseDue == null;
+    if (settling && step > (res.closeFell ? res.closeFell.step + 8 : 0)) break;
     if (res.clRose == null && step > 4 && res.closeRose == null && bkrCloseDue == null) {
       // CL never came on in the first intervals. Run on only while a timer that could still
       // bring it on is counting.
       const counting = K.svs.some(sv => { const t = tm.get(sv.label); return S.get(sv.label) && !S.get(sv.tLabel) && t.on < rsToMs(sv.pu, unit, freq); });
       if (!counting) break;
     }
+    // Fast-forward. With nothing changed for three intervals, S, P1 and P2 are identical and
+    // no edge can fire, so each following interval repeats this one exactly until a timer
+    // runs out: an SV pickup/dropout, the close-failure time (CFD, often minutes), or the
+    // breaker close landing. Stepping those ~4 ms intervals one by one evaluated every
+    // equation millions of times (Banner 751s, 12/05: ~9 s per event, page hung on 5 CEVs).
+    // Skip to a few intervals before the next timer runs out. The timers are advanced by the
+    // same repeated additions the loop would make, so they land on the same values.
+    if (!settling && step > 2 && step - lastChange >= 3) {
+      let waitMs = Infinity;
+      for (const sv of K.svs) {
+        const t = tm.get(sv.label), inOn = !!S.get(sv.label), out = !!S.get(sv.tLabel);
+        if (inOn && !out && sv.pu > 0 && t.on !== Infinity) waitMs = Math.min(waitMs, rsToMs(sv.pu, unit, freq) - t.on);
+        if (!inOn && out && sv.dro > 0 && t.off !== Infinity) waitMs = Math.min(waitMs, rsToMs(sv.dro, unit, freq) - t.off);
+      }
+      if (closeOn) waitMs = Math.min(waitMs, cfdMs - closeMs);
+      let k = Number.isFinite(waitMs) ? Math.floor(waitMs / dt) - 3 : Infinity;
+      if (bkrCloseDue != null) k = Math.min(k, bkrCloseDue - step - 3);
+      k = Math.min(k, stopAt - step - 1);
+      if (k > 0) {
+        for (const sv of K.svs) {
+          const t = tm.get(sv.label);
+          if (S.get(sv.label)) { if (t.on !== Infinity) for (let i = 0; i < k; i++) t.on += dt; }
+          else if (t.off !== Infinity) for (let i = 0; i < k; i++) t.off += dt;
+        }
+        if (closeOn) for (let i = 0; i < k; i++) closeMs += dt;
+        step += k;
+        res.steps = step;
+      }
+    }
   }
+  delete S.set;
   // A synthetic record the close-attempt trace can read.
   const n = res.steps + 1;
   const synth = {
@@ -366,21 +422,49 @@ function rsAuxOutputs(P, K, base, synth) {
   return res;
 }
 
-function analyzeCloseReadiness(P, A) {
+// present (optional): conditions now, from a faceplate capture (fpPresentState in faceplate.js):
+//   { set: Map(bit → on), breaker: true/false/null, notes: [...], capturedAt, fileName }
+// Its bits replace the record's last state; everything else keeps the record's last state.
+function analyzeCloseReadiness(P, A, present) {
   if (!P || !P.digitalLabels || !P.analogData || !P.analogData.length) return null;
   const K = rsCompile(P);
   if (!K.bkrBit) return null;
   const last = P.analogData.length - 1;
   const base = rsBaseState(P, last);
-  if (base.get(K.bkrBit)) return null;                  // breaker closed: nothing to close
-  if (base.get(K.closeBit)) return null;                // a close is already in progress — the trace covers it
+  let fitBase = null;
+  const presentNotes = [];
+  if (present) {
+    fitBase = new Map(base);
+    for (const [k, v] of present.set) base.set(k, !!v);
+    // The trip and close bits of the record's last sample are history, not now: let the trip
+    // equation and the close logic decide them from the present state.
+    if (!present.set.has(K.tripBit)) base.set(K.tripBit, false);
+    if (!present.set.has(K.closeBit)) base.set(K.closeBit, false);
+    if (!present.set.has(K.bkrBit)) {
+      const ins = K.bkrInputs.filter(n => present.set.has(n));
+      if (ins.length) base.set(K.bkrBit, ins.some(n => present.set.get(n)));
+      else if (present.breaker != null) base.set(K.bkrBit, present.breaker);
+      else presentNotes.push(`${K.bkrBit} is not on the faceplate; taken from the record (${base.get(K.bkrBit) ? 'closed' : 'open'}).`);
+    }
+    // Measured elements the faceplate could not settle and that are still on from the record.
+    const left = [...base].filter(([k, v]) => v && /^\d/.test(k) && !present.set.has(k)).map(([k]) => k);
+    if (left.length) presentNotes.push(`Still on from the record's last sample (not settled by the faceplate): ${left.slice(0, 12).join(', ')}${left.length > 12 ? ` and ${left.length - 12} more` : ''}.`);
+  }
   const out = {
     eventType: (P.eventInfo && (P.eventInfo.eventType || P.eventInfo.event)) || '',
     clName: K.clName, clEq: K.cl ? K.cl.text : null,
     commands: [], general: [], notes: [], verdict: null,
+    present: present ? { capturedAt: present.capturedAt, fileName: present.fileName, notes: [...(present.notes || []), ...presentNotes] } : null,
   };
   const U = rsUnits(P);
   out.units = U;
+  if (base.get(K.bkrBit)) {                             // breaker closed: nothing to close
+    if (!present) return null;
+    out.verdict = { kind: 'closed', tone: 'good', headline: 'Breaker closed in the faceplate capture — nothing to close', detail: '' };
+    out.notes = out.present.notes;
+    return out;
+  }
+  if (base.get(K.closeBit)) return null;                // a close is already in progress — the trace covers it
   if (!K.cl) { out.verdict = { kind: 'no-cl', tone: 'warn', headline: 'No close equation in this file', detail: 'No CL or CL3P setting, so how a close is issued is unknown.' }; return out; }
 
   const starters = rsCloseStarters(P, K.cl.text).slice(0, RS_MAX_COMMANDS);
@@ -392,7 +476,7 @@ function analyzeCloseReadiness(P, A) {
   const freq = (P.eventInfo && P.eventInfo.freq) || 60;
   for (const st of starters) {
     let sim;
-    try { sim = rsSimulate(P, K, base, st.term, { unit: U.unit }); } catch (e) { console.warn('close readiness sim failed', e); continue; }
+    try { sim = rsSimulate(P, K, base, st.term, { unit: U.unit, fitBase }); } catch (e) { console.warn('close readiness sim failed', e); continue; }
     const r = sim.res;
     let trace = null;
     try { trace = analyzeCloseAttempt(sim.synth, {}, null); } catch (e) { console.warn('readiness trace failed', e); }
@@ -433,7 +517,7 @@ function analyzeCloseReadiness(P, A) {
       .filter(b => b.cls && b.cls.cls === 'external' && !b.negated).map(b => b.name);
     if (extNames.length) {
       try {
-        const w = rsSimulate(P, K, base, st.term, { unit: U.unit, hold: Object.fromEntries(extNames.map(n => [n, true])) }).res;
+        const w = rsSimulate(P, K, base, st.term, { unit: U.unit, fitBase, hold: Object.fromEntries(extNames.map(n => [n, true])) }).res;
         cmd.whatIf = {
           names: extNames,
           energizes: w.closeOutAt != null,
@@ -477,7 +561,7 @@ function analyzeCloseReadiness(P, A) {
     if ((hw === 'BTFAIL' || hw === 'DTFAIL') && on) out.general.push({ sev: 'bad', text: `${hw} is on — ${hw === 'BTFAIL' ? 'battery test failed' : 'battery discharge test failed'}.` });
   }
   out.general.push({ sev: 'info', text: 'Not visible to the relay: close circuit wiring, close coil or actuator, mechanism, and 52A auxiliary contact.' });
-  out.notes = Array.from(new Set(out.commands.flatMap(c => c.notes)));
+  out.notes = Array.from(new Set([...(out.present ? out.present.notes : []), ...out.commands.flatMap(c => c.notes)]));
   out.verdict = main.verdict;
   return out;
 }
@@ -559,7 +643,23 @@ function rsCommandVerdict(cmd, K, P, trace) {
 // ════════════════════════════════════════════════════════════════════════════
 // RENDERING
 // ════════════════════════════════════════════════════════════════════════════
+// Trip records skip the close-readiness run (see analyze-cev.js). In its place: how to get a
+// record that can answer "would a close work now".
+const CR_TRIGGER_HOWTO = 'In QuickSet, open <b>Event History</b>, click <b>Trigger New Event</b>, then refresh the list and <b>Get Selected Events</b> for the new one (.CEV); drop it here. (Or in Terminal: <b>ACC</b>, then <b>TRI</b>.)';
+const CR_FACEPLATE_HOWTO = 'A QuickSet Device Overview screenshot (DG Hotkeys Ctrl+Alt+F) dropped onto this event also works: its inputs, targets and meter stand in for the record\'s last sample.';
+function crWhen(ms) {
+  if (!ms) return 'unknown time';
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
 function buildCloseReadinessCard(P, A) {
+  if (A && A.closeReadinessSkipped === 'trip') {
+    return `<div class="card yellow-accent"><div class="card-header">🔮 Close Readiness</div>
+      <div style="font-size:12.5px;line-height:1.55;">Not worked out for a trip record: the trip conditions are still in its last sample, so a close sent then is expected to fail and says nothing about now.</div>
+      <div style="font-size:12.5px;line-height:1.55;margin-top:6px;"><b>To check whether the breaker would likely close with present conditions,</b> upload a triggered event. ${CR_TRIGGER_HOWTO}</div>
+      <div style="font-size:12.5px;line-height:1.55;margin-top:6px;">${CR_FACEPLATE_HOWTO}</div>
+    </div>`;
+  }
   const R = A && A.closeReadiness;
   if (!R || !R.verdict) return '';
   const sev = { good: ['var(--green)', '✓'], bad: ['var(--red)', '✕'], warn: ['var(--yellow)', '⚠'], info: ['var(--accent)', 'ℹ'] };
@@ -591,11 +691,14 @@ function buildCloseReadinessCard(P, A) {
   }).join('');
   const gen = R.general.map(g => `<div style="font-size:12px;margin:3px 0;"><span style="color:${sev[g.sev][0]}">${sev[g.sev][1]}</span> ${ctEsc(g.text)}</div>`).join('');
   const notes = R.notes.length ? `<details style="margin-top:10px;"><summary style="cursor:pointer;font-size:11px;color:var(--text-muted);">Assumptions (${R.notes.length})</summary>${R.notes.map(n => `<div style="font-size:11px;color:var(--text-muted);margin:2px 0;">• ${ctEsc(n)}</div>`).join('')}</details>` : '';
-  return `<div class="card yellow-accent"><div class="card-header">🔮 Close Readiness — if a close were sent now</div>
+  const basis = R.present
+    ? `📷 Present conditions from the faceplate capture (${ctEsc(crWhen(R.present.capturedAt))}): its inputs and targets, and voltage/current elements worked out from its meter. Everything else at the record's last state.`
+    : 'Inputs and measured elements held at their last recorded state.';
+  return `<div class="card yellow-accent"><div class="card-header">🔮 Close Readiness — if a close were sent now${R.present ? ' (present conditions)' : ''}</div>
     <div style="font-size:13px;font-weight:700;color:${ctTone(R.verdict.tone)};margin-bottom:4px;">${ctEsc(R.verdict.headline)}</div>
-    <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;">Inputs and measured elements held at their last recorded state. Timer units: ${ctEsc(R.units.unit)} (${ctEsc(R.units.basis)}).</div>
+    <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;">${basis} Timer units: ${ctEsc(R.units.unit)} (${ctEsc(R.units.basis)}).</div>
     ${cmds}
-    <div style="margin-top:14px;font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-muted);">What else could stop the close</div>
+    ${gen ? `<div style="margin-top:14px;font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-muted);">What else could stop the close</div>` : ''}
     ${gen}
     ${notes}
   </div>`;
@@ -603,17 +706,30 @@ function buildCloseReadinessCard(P, A) {
 
 // compact: the small side-column card used next to the banner headline.
 function buildCloseReadinessBannerBlock(P, A, compact) {
+  if (A && A.closeReadinessSkipped === 'trip') {
+    const msg = `Upload a triggered event, or drop a faceplate screenshot, to see whether the breaker is likely to close with present conditions.`;
+    if (compact) {
+      return `<div class="side-note" style="border-left-color:var(--accent);" title="${CR_TRIGGER_HOWTO.replace(/<[^>]+>/g, '')}">
+        <div class="side-note-k">🔮 Will a close work now?</div>
+        <div class="side-note-v" style="font-weight:400;font-size:12px;line-height:1.45;">${msg} <span style="color:var(--text-muted);">${CR_TRIGGER_HOWTO}</span></div>
+      </div>`;
+    }
+    return `<div style="margin-top:14px;border:1px solid var(--accent);border-radius:8px;padding:10px 14px;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-muted);">🔮 Will a close work now?</div>
+      <div style="font-size:12.5px;margin-top:4px;">${msg} ${CR_TRIGGER_HOWTO}</div>
+    </div>`;
+  }
   const R = A && A.closeReadiness;
   if (!R || !R.verdict) return '';
   const c = ctTone(R.verdict.tone);
   if (compact) {
     return `<div class="side-note" style="border-left-color:${c};" title="More in the Diagnostics tab">
-      <div class="side-note-k">🔮 If a close were sent now</div>
+      <div class="side-note-k">🔮 If a close were sent now${R.present ? ' 📷' : ''}</div>
       <div class="side-note-v" style="color:${c};">${ctEsc(R.verdict.headline)}</div>
     </div>`;
   }
   return `<div style="margin-top:14px;border:1px solid ${c};border-radius:8px;padding:10px 14px;">
-    <div style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-muted);">🔮 If a close were sent now</div>
+    <div style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-muted);">🔮 If a close were sent now${R.present ? ` — 📷 faceplate ${ctEsc(crWhen(R.present.capturedAt))}` : ''}</div>
     <div style="font-size:13px;font-weight:700;color:${c};margin-top:4px;">${ctEsc(R.verdict.headline)}</div>
     <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px;">See the Close Readiness card in the Diagnostics tab.</div>
   </div>`;

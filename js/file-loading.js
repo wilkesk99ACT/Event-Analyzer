@@ -163,18 +163,44 @@ function processFiles(files) {
   const results = [];
   const errors = [];
   const serFiles = [];   // parsed QuickSet SER exports (analyze-ser.js)
+  const faceplates = []; // QuickSet Device Overview screenshots (faceplate.js)
   // Kept as-loaded so "Report a bug" can bundle the exact files the user dropped.
   LOADED_FILES = fileArray;
   LOAD_ERRORS = errors;
 
   const finish = () => {
-    if (results.length === 0 && serFiles.length && typeof ALL_EVENTS !== 'undefined' && ALL_EVENTS && ALL_EVENTS.length &&
+    if (results.length === 0 && (serFiles.length || faceplates.length) && typeof ALL_EVENTS !== 'undefined' && ALL_EVENTS && ALL_EVENTS.length &&
         document.getElementById('analysis-screen').style.display === 'block') {
-      // SER dropped onto events already open: attach it to them instead of starting over.
+      // SER or faceplate dropped onto events already open: attach to them instead of starting over.
       LOADED_FILES = (prevLoaded || []).concat(fileArray);
-      attachSer(ALL_EVENTS, serFiles);
+      if (serFiles.length) attachSer(ALL_EVENTS, serFiles);
+      if (faceplates.length) {
+        const used = attachFaceplates(ALL_EVENTS, faceplates);
+        // Dropped onto an open event but its file name names another site: it was meant for this one.
+        if (!used.length) {
+          const F = faceplates.sort((a, b) => (b.capturedAt || 0) - (a.capturedAt || 0))[0];
+          F.site = (ALL_EVENTS[CURRENT_IDX].parsed.settings || {}).RID || F.site;
+          attachFaceplates([ALL_EVENTS[CURRENT_IDX]], [F]);
+          const X = ALL_EVENTS[CURRENT_IDX].analysis.faceplate;
+          if (X) X.st.notes.unshift(`The screenshot's file name (${F.fileName}) does not name this relay; attached to the open event because it was dropped onto it.`);
+        }
+      }
+      if (errors.length) console.warn('Some files had errors:', errors);
       selectEvent(CURRENT_IDX);
       if (typeof siteNotesOnEventsLoaded === 'function') siteNotesOnEventsLoaded();   // sends the SER's relay clock
+      return;
+    }
+    if (results.length === 0 && faceplates.length && !serFiles.length) {
+      // Faceplate on its own: show the reading; it needs a record of the same relay to simulate.
+      const F = faceplates[0];
+      const box = document.getElementById('errorMsg');
+      box.innerHTML = `<div style="text-align:left;">
+        <div style="margin-bottom:6px;font-weight:700;">📷 ${fpEsc(F.fileName)} — ${fpEsc(F.model || 'QuickSet faceplate')}, ${fpEsc(fpWhen(F.capturedAt))}</div>
+        <div style="margin-bottom:4px;"><b>Lit:</b> ${fpLitList(F) || 'none'}</div>
+        <div style="margin-bottom:4px;"><b>On:</b> ${fpEsc(F.bits.filter(b => b.on && b.label !== 'NA').map(b => b.label).join(', ') || 'none')}</div>
+        <div style="margin-bottom:8px;"><b>Meter:</b> ${fpEsc(fpMeterLine(F))}</div>
+        <div style="opacity:.8;">Drop it with a CEV from this relay (or onto one already open) to check whether a close would work with these conditions.</div></div>`;
+      box.style.display = 'block';
       return;
     }
     if (results.length === 0 && serFiles.length) {
@@ -211,6 +237,8 @@ function processFiles(files) {
 
     // SER exports dropped alongside: attach the one from the same relay to each CEV.
     if (serFiles.length) attachSer(results, serFiles);
+    // Faceplate screenshots: present conditions for the close-readiness check.
+    if (faceplates.length && typeof attachFaceplates === 'function') attachFaceplates(results, faceplates);
 
     ALL_EVENTS = results;
     CURRENT_IDX = 0;
@@ -321,6 +349,12 @@ function processFiles(files) {
             errors.push(`${file.name} → ${entry.name}: ${err.message}`);
           }
         }
+      } else if (typeof fpIsImageFile === 'function' && fpIsImageFile(file)) {
+        // A screenshot: read it as a QuickSet Device Overview (faceplate.js).
+        const F = await fpReadFile(file);
+        if (F) faceplates.push(F);
+        else errors.push(`${file.name}: not a QuickSet Device Overview screenshot (no Contact I/O boxes found)`);
+        return;
       } else if (/\.evt$/i.test(file.name)) {
         // Proprietary Eaton binary — nothing usable beyond the plain-text fault-summary line,
         // and that's only recoverable if a matching .cfg/.dat/.txt bundle covers this event

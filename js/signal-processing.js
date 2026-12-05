@@ -259,7 +259,48 @@ function computePhaseDiffMagnitude(sX, sY, N, scale = 1) {
 //     did. So the pickup is real, but it cannot cause a trip.
 
 // Relay-word bit state as of a given ANALOG sample index, from the record's own digital data.
+// Per-record lookup index for bitStateAtAnalogIdx / digital label checks. The close-attempt
+// walk asks for thousands of bit states on records with ~1,200 labels; scanning the label list
+// and every transition each time made Banner 751 CEVs take seconds apiece (12/05). The index is
+// rebuilt whenever the arrays it was made from are replaced or change length.
+const _bitIdxCache = new WeakMap();
+function bitIndexFor(P) {
+  const trans = P.digitalTransitions || [], init = P.initialDigitalState || [], labels = P.digitalLabels || [];
+  let c = _bitIdxCache.get(P);
+  if (c && c.trans === trans && c.nTrans === trans.length && c.init === init && c.nInit === init.length
+      && c.labels === labels && c.nLabels === labels.length) return c;
+  c = { trans, nTrans: trans.length, init, nInit: init.length, labels, nLabels: labels.length,
+        initSet: new Set(init), labelSet: new Set(labels), byLabel: new Map(), sorted: true };
+  for (let i = 0; i < trans.length; i++) {
+    const tr = trans[i];
+    if (i && !(tr.analogSampleIdx >= trans[i - 1].analogSampleIdx)) { c.sorted = false; break; }
+    const firsts = new Set();
+    for (const ch of (tr.changes || [])) {
+      if (firsts.has(ch.label)) continue;   // .find() in the scan takes the first change per label
+      firsts.add(ch.label);
+      let list = c.byLabel.get(ch.label);
+      if (!list) c.byLabel.set(ch.label, list = []);
+      list.push(tr.analogSampleIdx, ch.asserted);
+    }
+  }
+  _bitIdxCache.set(P, c);
+  return c;
+}
+function hasDigitalLabel(P, label) { return bitIndexFor(P).labelSet.has(label); }
+
 function bitStateAtAnalogIdx(P, label, analogIdx) {
+  const ix = bitIndexFor(P);
+  if (ix.sorted && typeof analogIdx === 'number' && !Number.isNaN(analogIdx)) {
+    // Last change at or before analogIdx (the list is in record order, two slots per change).
+    const list = ix.byLabel.get(label);
+    let state = ix.initSet.has(label), seen = state;
+    if (list) {
+      let lo = 0, hi = list.length / 2 - 1, at = -1;
+      while (lo <= hi) { const m = (lo + hi) >> 1; if (list[2 * m] <= analogIdx) { at = m; lo = m + 1; } else hi = m - 1; }
+      if (at >= 0) { state = list[2 * at + 1]; seen = true; }
+    }
+    return { state, known: seen || ix.labelSet.has(label) };
+  }
   let state = (P.initialDigitalState || []).includes(label);
   let seen = state;
   for (const tr of (P.digitalTransitions || [])) {

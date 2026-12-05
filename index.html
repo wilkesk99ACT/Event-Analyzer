@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CEV Trip Analyzer</title>
 <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@300;400;500&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/styles.css?v=2026-12-05b">
+<link rel="stylesheet" href="css/styles.css?v=2026-12-05g">
 </head>
 <body>
 
@@ -26,9 +26,9 @@
   <div class="drop-zone" id="dropZone">
     <div class="drop-icon">📁</div>
     <div class="drop-label">Drop files here or click to browse</div>
-    <div class="drop-hint">SEL .CEV, SEL-851 .evzip, or Eaton Form 6 COMTRADE (.cfg + .dat + settings.txt). Add a QuickSet SER export (.txt) with the CEV to trace trips the CEV missed.</div>
+    <div class="drop-hint">SEL .CEV, SEL-851 .evzip, or Eaton Form 6 COMTRADE (.cfg + .dat + settings.txt). Add a QuickSet SER export (.txt) with the CEV to trace trips the CEV missed, or a QuickSet Device Overview screenshot (.png) to check a close against present conditions.</div>
   </div>
-  <input type="file" id="fileInput" accept=".cev,.CEV,.txt,.evzip,.EVZIP,.zip,.ZIP,.cfg,.CFG,.dat,.DAT,.hdr,.HDR" style="display:none" multiple>
+  <input type="file" id="fileInput" accept=".cev,.CEV,.txt,.evzip,.EVZIP,.zip,.ZIP,.cfg,.CFG,.dat,.DAT,.hdr,.HDR,.png,.PNG,.jpg,.jpeg" style="display:none" multiple>
   <div id="errorMsg" class="error-msg" style="display:none"></div>
   <button id="errorReportLink" class="btn btn-bug" style="display:none;margin:12px auto 0;" onclick="openBugReport()">🐞 Report this problem</button>
 </div>
@@ -218,46 +218,48 @@
   <div class="content" id="contentArea"></div>
 </div>
 
-<script src="js/tooltips.js?v=2026-12-05b"></script>
-<script src="js/parse-cev.js?v=2026-12-05b"></script>
-<script src="js/ored-aggregates.js?v=2026-12-05b"></script>
-<script src="js/analyze-trip-margin.js?v=2026-12-05b"></script>
-<script src="js/analyze-cev.js?v=2026-12-05b"></script>
-<script src="js/analyze-reclose.js?v=2026-12-05b"></script>
-<script src="js/analyze-custom-close.js?v=2026-12-05b"></script>
-<script src="js/analyze-ser.js?v=2026-12-05b"></script>
-<script src="js/analyze-close-attempt.js?v=2026-12-05b"></script>
-<script src="js/analyze-close-readiness.js?v=2026-12-05b"></script>
-<script src="js/logic-tree-panel.js?v=2026-12-05b"></script>
-<script src="js/banner.js?v=2026-12-05b"></script>
-<script src="js/signal-processing.js?v=2026-12-05b"></script>
-<script src="js/magnitude-charts.js?v=2026-12-05b"></script>
-<script src="js/chart-state-and-playback.js?v=2026-12-05b"></script>
-<script src="js/gif-export-main.js?v=2026-12-05b"></script>
-<script src="js/chart-rendering.js?v=2026-12-05b"></script>
-<script src="js/analog-picker.js?v=2026-12-05b"></script>
-<script src="js/consistency-panel.js?v=2026-12-05b"></script>
-<script src="js/logic-graph-model.js?v=2026-12-05b"></script>
-<script src="js/logic-graph-render.js?v=2026-12-05b"></script>
-<script src="js/app-shell.js?v=2026-12-05b"></script>
-<script src="js/parse-form6.js?v=2026-12-05b"></script>
-<script src="js/form6-ui.js?v=2026-12-05b"></script>
-<script src="js/parse-sel851.js?v=2026-12-05b"></script>
-<script src="js/analyze-sel851.js?v=2026-12-05b"></script>
-<script src="js/sel851-ui.js?v=2026-12-05b"></script>
-<script src="js/file-loading.js?v=2026-12-05b"></script>
-<script src="js/event-selector-and-help.js?v=2026-12-05b"></script>
-<script src="js/logic-graph-svg.js?v=2026-12-05b"></script>
-<script src="js/logic-graph-playback.js?v=2026-12-05b"></script>
-<script src="js/gif-export.js?v=2026-12-05b"></script>
-<script src="js/canvas-export.js?v=2026-12-05b"></script>
-<script src="js/bit-detail-modal.js?v=2026-12-05b"></script>
-<script src="js/bug-report.js?v=2026-12-05b"></script>
-<script src="js/walkthrough.js?v=2026-12-05b"></script>
-<script src="js/trip-measurements.js?v=2026-12-05b"></script>
-<script src="js/measured-panel.js?v=2026-12-05b"></script>
-<script src="js/site-notes-link.js?v=2026-12-05b"></script>
-<script src="js/settings-window.js?v=2026-12-05b"></script>
-<script src="js/main.js?v=2026-12-05b"></script>
+<script src="js/tooltips.js?v=2026-12-05g"></script>
+<script src="js/parse-cev.js?v=2026-12-05g"></script>
+<script src="js/ored-aggregates.js?v=2026-12-05g"></script>
+<script src="js/analyze-trip-margin.js?v=2026-12-05g"></script>
+<script src="js/analyze-cev.js?v=2026-12-05g"></script>
+<script src="js/analyze-reclose.js?v=2026-12-05g"></script>
+<script src="js/analyze-custom-close.js?v=2026-12-05g"></script>
+<script src="js/analyze-ser.js?v=2026-12-05g"></script>
+<script src="js/analyze-close-attempt.js?v=2026-12-05g"></script>
+<script src="js/analyze-close-readiness.js?v=2026-12-05g"></script>
+<script src="js/faceplate-glyphs.js?v=2026-12-05g"></script>
+<script src="js/faceplate.js?v=2026-12-05g"></script>
+<script src="js/logic-tree-panel.js?v=2026-12-05g"></script>
+<script src="js/banner.js?v=2026-12-05g"></script>
+<script src="js/signal-processing.js?v=2026-12-05g"></script>
+<script src="js/magnitude-charts.js?v=2026-12-05g"></script>
+<script src="js/chart-state-and-playback.js?v=2026-12-05g"></script>
+<script src="js/gif-export-main.js?v=2026-12-05g"></script>
+<script src="js/chart-rendering.js?v=2026-12-05g"></script>
+<script src="js/analog-picker.js?v=2026-12-05g"></script>
+<script src="js/consistency-panel.js?v=2026-12-05g"></script>
+<script src="js/logic-graph-model.js?v=2026-12-05g"></script>
+<script src="js/logic-graph-render.js?v=2026-12-05g"></script>
+<script src="js/app-shell.js?v=2026-12-05g"></script>
+<script src="js/parse-form6.js?v=2026-12-05g"></script>
+<script src="js/form6-ui.js?v=2026-12-05g"></script>
+<script src="js/parse-sel851.js?v=2026-12-05g"></script>
+<script src="js/analyze-sel851.js?v=2026-12-05g"></script>
+<script src="js/sel851-ui.js?v=2026-12-05g"></script>
+<script src="js/file-loading.js?v=2026-12-05g"></script>
+<script src="js/event-selector-and-help.js?v=2026-12-05g"></script>
+<script src="js/logic-graph-svg.js?v=2026-12-05g"></script>
+<script src="js/logic-graph-playback.js?v=2026-12-05g"></script>
+<script src="js/gif-export.js?v=2026-12-05g"></script>
+<script src="js/canvas-export.js?v=2026-12-05g"></script>
+<script src="js/bit-detail-modal.js?v=2026-12-05g"></script>
+<script src="js/bug-report.js?v=2026-12-05g"></script>
+<script src="js/walkthrough.js?v=2026-12-05g"></script>
+<script src="js/trip-measurements.js?v=2026-12-05g"></script>
+<script src="js/measured-panel.js?v=2026-12-05g"></script>
+<script src="js/site-notes-link.js?v=2026-12-05g"></script>
+<script src="js/settings-window.js?v=2026-12-05g"></script>
+<script src="js/main.js?v=2026-12-05g"></script>
 </body>
 </html>

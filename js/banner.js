@@ -203,6 +203,7 @@ function renderBanner() {
             ${buildRequiredConditionsBlock(cause)}
             ${typeof buildSerBlock === 'function' ? buildSerBlock(ANALYSIS) : ''}
             ${typeof buildSerPromptBlock === 'function' ? buildSerPromptBlock(PARSED, ANALYSIS) : ''}
+            ${typeof buildFaceplateBlock === 'function' ? buildFaceplateBlock(ANALYSIS) : ''}
           </div>
           ${buildBannerSideNotes(PARSED, ANALYSIS)}
         </div>
