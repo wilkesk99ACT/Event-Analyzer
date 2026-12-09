@@ -244,6 +244,9 @@ async function snProcessAll() {
       return { ids, match, decision: snDecide(evt, match) };
     });
     await snSendPending();
+    // Keep the file itself too (the newest 3 opened here, per site), apart from the trip.
+    try { await snStoreAnalyzed(); }
+    catch (e) { console.warn('Site Notes link: could not store the event file', e); }
   } catch (e) {
     console.error('Site Notes link', e);
     SN.error = 'Could not read Site Notes: ' + (e && e.message);
@@ -321,6 +324,116 @@ async function snInboxItem(evt, site) {
   const text = (src && src.text) || P.raw;
   if (!text) return null;
   return Object.assign(base, { fileName: evt.fileName, text });
+}
+
+// ── Stored event files: Site Notes/Events ──
+// Site Notes keeps the newest event files of each site on disk, as they came:
+// the 3 newest from Fiix (the Fiix CEV Fetcher saves those) and the 3 newest
+// opened here. Same folder and index.json as the fetcher writes:
+//   Site Notes/Events/<site> [<id>]/<date> <file name>
+//   Site Notes/Events/index.json  { sites: { <id>: { folder, files: [...] } } }
+// A file opened here is source "analyzer". Only analyzer files are removed
+// here, and only the ones this code saved, so the Fiix set is never touched.
+const SN_EVENTS_KEEP = 3;
+const SN_EVENTS_TYPE = 'site-notes-event-files';
+const snSafeName = s => String(s || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ')
+  .trim().replace(/[. ]+$/, '').slice(0, 80);
+
+// The event file's bytes: {name, kind, bytes} or null.
+async function snEventFile(evt) {
+  const P = evt.parsed, src = evt.source;
+  if (P.format === 'sel851') {
+    if (src && src.kind === 'evzip') return { name: src.name, kind: 'evzip', bytes: src.bytes };
+    if (src && src.kind === 'files') {
+      const files = await Promise.all(src.files.map(async f => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })));
+      return { name: src.name.replace(/\.cfg$/i, '') + '.evzip', kind: 'evzip', bytes: snStoredZip(files) };
+    }
+    return null;
+  }
+  const text = (src && src.text) || P.raw;
+  if (!text) return null;
+  // CEVs are ASCII; a char above 255 means the text was decoded as UTF-8.
+  let bytes;
+  if (/[^\x00-\xff]/.test(text)) bytes = new TextEncoder().encode(text);
+  else { bytes = new Uint8Array(text.length); for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i); }
+  return { name: evt.fileName || 'event.cev', kind: 'cev', bytes };
+}
+
+async function snStoreAnalyzed() {
+  const want = new Map();   // siteId -> [{evt, ids}]
+  const groups = new Set();
+  for (let i = 0; i < ALL_EVENTS.length; i++) {
+    const r = SN.results[i], evt = ALL_EVENTS[i];
+    if (!r || !r.match || !r.match.site || r.match.confirm || evt.parsed.format === 'form6') continue;
+    const src = evt.source;
+    if (src && src.group) { if (groups.has(src.group)) continue; groups.add(src.group); }   // one file per .evzip
+    if (!r.ids.at) continue;
+    const k = r.match.site.id;
+    if (!want.has(k)) want.set(k, []);
+    want.get(k).push({ evt, ids: r.ids, site: r.match.site });
+  }
+  if (!want.size) return;
+  const dir = await SN.dir.getDirectoryHandle('Events', { create: true });
+  const read = async () => {
+    try {
+      const j = JSON.parse(await (await (await dir.getFileHandle('index.json')).getFile()).text());
+      if (j && j.type === SN_EVENTS_TYPE && j.sites && typeof j.sites === 'object') return j;
+    } catch (e) { /* none yet */ }
+    return { type: SN_EVENTS_TYPE, version: 1, sites: {} };
+  };
+  // Write the files first, then read index.json again just before writing it,
+  // so a fetcher run that wrote it meanwhile is not lost.
+  const plan = new Map();
+  const idx0 = await read();
+  for (const [siteId, list] of want) {
+    const ent0 = idx0.sites[siteId] || {};
+    const folder = ent0.folder || `${snSafeName(list[0].site.name) || 'Site'} [${siteId}]`;
+    const have = (ent0.files || []).filter(f => f.source === 'analyzer');
+    const recs = [];
+    let fdir = null;
+    for (const { evt, ids } of list) {
+      const key = `${snNorm(ids.tid)}|${ids.at}`;
+      if (have.some(f => f.key === key)) continue;
+      // Only worth writing when it would be among the newest analyzer files.
+      const newer = have.concat(recs).filter(f => (f.at || '') > ids.at).length;
+      if (newer >= SN_EVENTS_KEEP) continue;
+      const f = await snEventFile(evt);
+      if (!f) continue;
+      fdir = fdir || await dir.getDirectoryHandle(folder, { create: true });
+      const base = `${ids.at.slice(0, 10)} ${snSafeName(f.name) || 'event.' + f.kind}`;
+      const taken = new Set((ent0.files || []).concat(recs).map(x => String(x.saved).toLowerCase()));
+      let saved = base, n = 2;
+      while (taken.has(saved.toLowerCase())) {
+        const dot = base.lastIndexOf('.');
+        saved = dot > 0 ? `${base.slice(0, dot)} (${n})${base.slice(dot)}` : `${base} (${n})`; n++;
+      }
+      const fh = await fdir.getFileHandle(saved, { create: true });
+      const w = await fh.createWritable();
+      await w.write(f.bytes); await w.close();
+      const info = evt.parsed.eventInfo || {};
+      recs.push({ source: 'analyzer', key, name: f.name, saved, size: f.bytes.byteLength, kind: f.kind,
+        at: ids.at, event: info.eventType || null, ref: info.refNum != null && info.refNum !== '' ? Number(info.refNum) || null : null,
+        settings: !!evt.parsed.settingsText, tid: ids.tid || null, savedAt: new Date().toISOString() });
+    }
+    if (recs.length) plan.set(siteId, { folder, name: list[0].site.name, recs });
+  }
+  if (!plan.size) return;
+  const idx = await read();
+  for (const [siteId, p] of plan) {
+    const ent = idx.sites[siteId] || (idx.sites[siteId] = { files: [], bad: [] });
+    ent.folder = ent.folder || p.folder; ent.name = p.name; ent.files = ent.files || [];
+    const fdir = await dir.getDirectoryHandle(ent.folder, { create: true });
+    const others = ent.files.filter(f => f.source !== 'analyzer');
+    let mine = ent.files.filter(f => f.source === 'analyzer');
+    for (const r of p.recs) if (!mine.some(f => f.key === r.key)) mine.push(r);
+    mine.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+    for (const f of mine.slice(SN_EVENTS_KEEP)) { try { await fdir.removeEntry(f.saved); } catch (e) { /* gone */ } }
+    ent.files = others.concat(mine.slice(0, SN_EVENTS_KEEP));
+  }
+  idx.keep = SN_EVENTS_KEEP; idx.updated = new Date().toISOString();
+  const fh = await dir.getFileHandle('index.json', { create: true });
+  const w = await fh.createWritable();
+  await w.write(JSON.stringify(idx, null, 1)); await w.close();
 }
 
 async function snWriteInbox(items) {
