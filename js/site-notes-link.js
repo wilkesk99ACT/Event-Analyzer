@@ -366,6 +366,8 @@ async function snStoreAnalyzed() {
     const r = SN.results[i], evt = ALL_EVENTS[i];
     if (!r || !r.match || !r.match.site || r.match.confirm || evt.parsed.format === 'form6') continue;
     const src = evt.source;
+    // opened from Site Notes: that file is stored already
+    if (typeof SN_OPENED_NAMES !== 'undefined' && (SN_OPENED_NAMES.has(evt.fileName) || (src && SN_OPENED_NAMES.has(src.name)))) continue;
     if (src && src.group) { if (groups.has(src.group)) continue; groups.add(src.group); }   // one file per .evzip
     if (!r.ids.at) continue;
     const k = r.match.site.id;

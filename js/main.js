@@ -57,3 +57,24 @@ window.addEventListener('drop', e => {
 // functionality no longer depends on hitting it exactly.
 dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragover'); });
 dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+
+// ── Opened from Site Notes ("Open in Event Analyzer" on a stored event file or a trip) ──
+// Site Notes opens this page as index.html#sn-open=<token> and, once told the page is
+// ready, posts the event file(s): { type: 'sn-open-event', token, files: [{ name, bytes }] }.
+// Only the window that opened this page, with the token from the address, is listened to.
+// Files that come this way are already stored in Site Notes, so site-notes-link.js does not
+// store them again (SN_OPENED_NAMES).
+var SN_OPENED_NAMES = new Set();
+(function () {
+  var m = location.hash.match(/sn-open=([\w-]+)/);
+  if (!m || !window.opener) return;
+  var token = m[1];
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (e.source !== window.opener || !d || d.type !== 'sn-open-event' || d.token !== token) return;
+    var files = (d.files || []).map(function (f) { SN_OPENED_NAMES.add(f.name); return new File([f.bytes], f.name, { type: 'application/octet-stream' }); });
+    if (files.length) processFiles(files);
+    history.replaceState(null, '', location.pathname + location.search);   // a reload starts clean
+  });
+  try { window.opener.postMessage({ type: 'sn-analyzer-ready', token: token }, '*'); } catch (e) { /* opener gone */ }
+})();
