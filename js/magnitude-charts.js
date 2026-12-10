@@ -21,6 +21,16 @@ function renderMagnitudeChartSVG(traces, opts) {
 
   let allVals = [];
   traces.forEach(t => { allVals = allVals.concat(t.values); });
+  // Pickup reference lines (opts.refLines: [{value, label, color, strong}]). One near the data
+  // widens the scale to include it; one far above (a 50P set at 10× load) would flatten the
+  // traces, so it is listed along the top edge instead of drawn.
+  const dataMax = Math.max(...allVals.filter(v => isFinite(v)));
+  const refIn = [], refAbove = [];
+  for (const r of opts.refLines || []) {
+    if (!(r.value > 0) || !isFinite(r.value)) continue;
+    (r.value <= Math.max(dataMax * 1.6, 1e-9) ? refIn : refAbove).push(r);
+  }
+  refIn.forEach(r => allVals.push(r.value));
   let minV = Math.min(...allVals);
   let maxV = Math.max(...allVals);
   if (opts.forceZeroBaseline) minV = Math.min(0, minV);
@@ -192,6 +202,27 @@ function renderMagnitudeChartSVG(traces, opts) {
     polylines += `<polyline points="${pts}" fill="none" stroke="${t.color}" stroke-width="${opts.compact ? 1.2 : 1.4}" opacity="0.95"${dashAttr}/>`;
   });
 
+  // Pickup lines: dashed, labelled at the right end of the plot. Labels that would sit on top
+  // of each other step left. Drawn under the traces' markers so the cursor box stays readable.
+  let refSvg = '';
+  {
+    const refFont = opts.compact ? 9.5 : 10.5;
+    const placed = [];
+    [...refIn].sort((a, b) => b.value - a.value).forEach(r => {
+      const y = yScale(r.value);
+      const w = r.label.length * refFont * 0.58 + 6;
+      let xr = marginLeft + plotW - 3;
+      for (const p of placed) if (Math.abs(p.y - y) < refFont + 1 && xr > p.xl - 4) xr = p.xl - 8;
+      placed.push({ y, xl: xr - w });
+      refSvg += `<line x1="${marginLeft}" y1="${y.toFixed(1)}" x2="${marginLeft + plotW}" y2="${y.toFixed(1)}" stroke="${r.color}" stroke-width="${r.strong ? 1.4 : 1}" stroke-dasharray="${r.strong ? '7,3' : '4,4'}" opacity="${r.strong ? 0.95 : 0.6}"/>`;
+      refSvg += `<text x="${xr.toFixed(1)}" y="${(y - 3).toFixed(1)}" text-anchor="end" font-size="${refFont}" font-weight="${r.strong ? 700 : 500}" fill="${r.color}" opacity="${r.strong ? 1 : 0.85}" paint-order="stroke" stroke="${opts.bg || 'var(--bg2)'}" stroke-width="3">${r.label}</text>`;
+    });
+    if (refAbove.length) {
+      const txt = 'Above the scale: ' + refAbove.sort((a, b) => a.value - b.value).map(r => r.label).join(' · ');
+      refSvg += `<text x="${marginLeft + plotW - 3}" y="${marginTop + refFont}" text-anchor="end" font-size="${refFont}" fill="var(--text-dim)" paint-order="stroke" stroke="${opts.bg || 'var(--bg2)'}" stroke-width="3">↑ ${txt}</text>`;
+    }
+  }
+
   // Legend
   let legend = '';
   const legendSwatch = opts.compact ? 7 : 9;
@@ -205,6 +236,7 @@ function renderMagnitudeChartSVG(traces, opts) {
   return `<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" style="width:100%;height:${height}px;background:${bg};border-radius:${opts.compact ? 6 : 8}px;display:block;">
     ${gridLines}${vGridLines}
     <rect x="${marginLeft}" y="${marginTop}" width="${plotW}" height="${plotH}" fill="none" stroke="var(--card-border)" stroke-width="1"/>
+    ${refSvg}
     ${polylines}
     ${markers}
     ${yLabels}${xLabels}

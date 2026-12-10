@@ -149,6 +149,69 @@ function sliceChartWindow(kind, fullTraces, tripIdxFull, triggerIdxFull, msPerSa
   return { slicedTraces, tripIdx, triggerIdx, cursorIdx, markAIdx, markBIdx, xOffsetMs: startIdx * msPerSample };
 }
 
+// Pickup levels to draw on the Current / Voltage Magnitude charts, in the chart's own units.
+//   current: phase overcurrent (50P levels, 51P) against the phase magnitudes. Load detectors
+//            (a 50 element only used to tell the site is carrying current) are left off.
+//   voltage: Y-terminal phase undervoltage/overvoltage levels (one line per level; the 651R's
+//            per-phase bits share a pickup). Phase-to-phase and sequence elements measure other
+//            quantities than this chart plots, so they are left off.
+// The element that tripped, or the overcurrent element that saw the fault, is drawn bolder.
+let SHOW_PICKUP_LINES = (() => { try { return localStorage.getItem('ea_pickup_lines') !== 'off'; } catch (e) { return true; } })();
+function pickupToggleHTML() {
+  return ` <span class="pickup-toggle${SHOW_PICKUP_LINES ? ' on' : ''}" title="Show or hide the relay's pickup levels on the current and voltage charts" onclick="event.stopPropagation(); togglePickupLines();">${SHOW_PICKUP_LINES ? '◼ pickups shown' : '◻ pickups hidden'}</span>`;
+}
+function togglePickupLines() {
+  SHOW_PICKUP_LINES = !SHOW_PICKUP_LINES;
+  try { localStorage.setItem('ea_pickup_lines', SHOW_PICKUP_LINES ? 'on' : 'off'); } catch (e) {}
+  rerenderZoomChart('current'); rerenderZoomChart('voltage');
+}
+function pickupRefLines(P, A, kind) {
+  if (!SHOW_PICKUP_LINES || !A || !A.cursorData) return [];
+  const cd = A.cursorData;
+  // Elements in the trip: the trip chain (27YB2 → SV04 → SV04T → TRIP3P) and the margin's element.
+  const inTrip = new Set();
+  const addEl = s => { if (s) inTrip.add(String(s).replace(/[PT]$/, '')); };
+  ((A.tripCause && A.tripCause.causeChain) || []).forEach(c => addEl(c && (c.label || c)));
+  addEl(A.tripMargin && A.tripMargin.element);
+  addEl(A.tripCause && A.tripCause.immediateCause);
+  const faultEl = A.faultSeverity && A.faultSeverity.lead && A.faultSeverity.lead.el;
+  const out = [];
+  if (kind === 'current') {
+    const roleOf = el => (typeof A._currentElementRole === 'function' ? A._currentElementRole(el) : null);
+    for (const r of A.protectionRows || []) {
+      if (r.seriesKey !== 'maxPhaseI' || !(r.pickup > 0)) continue;
+      const role = roleOf(r.el);
+      if (role && role.role === 'load-detector') continue;
+      const v = cd.iDataIsPrimary ? r.pickup * (cd.CTR || 1) : r.pickup;
+      const pri = r.pickup * (cd.CTR || 1);
+      out.push({ value: v, label: `${r.el} ${fmtPri(pri)} A`, color: '#f87171', strong: inTrip.has(r.el) || r.el === faultEl });
+    }
+  } else if (kind === 'voltage') {
+    const groups = new Map();
+    for (const r of A.voltageRows || []) {
+      if (r.term !== 'Y' || !['A', 'B', 'C', 'minPhase', 'maxPhase'].includes(r.kind) || !(r.pickup > 0)) continue;
+      const name = r.element.replace(/^(27Y|59Y)[ABC](\d)$/, '$1$2');
+      const key = name + '|' + r.pickup;
+      const g = groups.get(key) || { name, row: r, els: [] };
+      g.els.push(r.element);
+      groups.set(key, g);
+    }
+    for (const g of groups.values()) {
+      const r = g.row, ptr = cd.PTRY || 1;
+      const strong = g.els.some(e => inTrip.has(e)) || inTrip.has(g.name);
+      // An undervoltage level at or above nominal, or an overvoltage level at or below it, is a
+      // "voltage is healthy / present" check in the logic, not a trip level: left off unless it
+      // is the element that tripped (Goodfarm: 59Y1 at 95%, 27Y3 at 110%).
+      const pu = cd.VNOM ? r.pickup / cd.VNOM : null;
+      if (!strong && pu != null && (r.type === 'UV' ? pu >= 1 : pu <= 1)) continue;
+      const v = secondaryVToRaw(cd, r.pickup, ptr);
+      const pct = cd.VNOM ? ` (${Math.round(r.pickup / cd.VNOM * 100)}%)` : '';
+      out.push({ value: v, label: `${g.name} ${fmtPri(r.pickup * ptr / 1000)} kV${pct}`, color: r.type === 'UV' ? '#fbbf24' : '#f87171', strong });
+    }
+  }
+  return out;
+}
+
 function buildCurrentMagChart(P, A, compact, heightOverride) {
   const data = P.analogData || [];
   if (!data.length) return '';
@@ -179,11 +242,12 @@ function buildCurrentMagChart(P, A, compact, heightOverride) {
       marginTop: 12, marginBottom: 22,
       numHGrid: 4, numVGrid: 8, fontSize: 12, msPerSample, yUnit: unit,
       forceZeroBaseline: true, triggerIdx, tripIdx, cursorIdx, markAIdx, markBIdx, compact: true, bg: 'var(--card)', xOffsetMs,
+      refLines: pickupRefLines(P, A, 'current'),
     });
-    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">Current Magnitude${zoomHintHTML('current')}</div><div class="chart-svg-slot" id="chartSlot-current">${svg}</div>${analogPickerHTML('current')}</div>`;
+    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">Current Magnitude${zoomHintHTML('current')}${pickupToggleHTML()}</div><div class="chart-svg-slot" id="chartSlot-current">${svg}</div>${analogPickerHTML('current')}</div>`;
   }
 
-  const svg = renderMagnitudeChartSVG(traces, { msPerSample, yUnit: unit, forceZeroBaseline: true, triggerIdx: triggerIdxFull, tripIdx: tripIdxFull });
+  const svg = renderMagnitudeChartSVG(traces, { msPerSample, yUnit: unit, forceZeroBaseline: true, triggerIdx: triggerIdxFull, tripIdx: tripIdxFull, refLines: pickupRefLines(P, A, 'current') });
   return `<div class="card blue-accent"><div class="card-header">〰️ Current Magnitude</div>${svg}
     <div style="margin-top:8px;font-size:11px;color:var(--text-muted)">${magMethodNote(P)}</div>
   </div>`;
@@ -235,11 +299,12 @@ function buildVoltageMagChart(P, A, compact, heightOverride) {
       marginTop: 12, marginBottom: 22,
       numHGrid: 4, numVGrid: 8, fontSize: 12, msPerSample, yUnit: unit,
       forceZeroBaseline: false, triggerIdx, tripIdx, cursorIdx, markAIdx, markBIdx, compact: true, bg: 'var(--card)', xOffsetMs,
+      refLines: pickupRefLines(P, A, 'voltage'),
     });
-    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">${title}${zoomHintHTML('voltage')}</div><div class="chart-svg-slot" id="chartSlot-voltage">${svg}</div>${analogPickerHTML('voltage')}</div>`;
+    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">${title}${zoomHintHTML('voltage')}${pickupToggleHTML()}</div><div class="chart-svg-slot" id="chartSlot-voltage">${svg}</div>${analogPickerHTML('voltage')}</div>`;
   }
 
-  const svg = renderMagnitudeChartSVG(traces, { msPerSample, yUnit: unit, forceZeroBaseline: false, triggerIdx: triggerIdxFull, tripIdx: tripIdxFull });
+  const svg = renderMagnitudeChartSVG(traces, { msPerSample, yUnit: unit, forceZeroBaseline: false, triggerIdx: triggerIdxFull, tripIdx: tripIdxFull, refLines: pickupRefLines(P, A, 'voltage') });
   return `<div class="card blue-accent"><div class="card-header">🔌 ${title}</div>${svg}
     <div style="margin-top:8px;font-size:11px;color:var(--text-muted)">${magMethodNote(P)}</div>
   </div>`;
