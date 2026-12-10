@@ -220,7 +220,9 @@ function snDecide(evt, m) {
   if (existing) {
     // Recorded before Site Notes kept measured values: send once more to fill them in.
     const canMeasure = (P.analogData || []).length > 0;
-    if (!existing.meas && canMeasure && !(sent && sent.refresh)) return { state: 'send', refresh: true, trip: existing };
+    // Same for the fault summary (fault-severity.js), kept since 2026-12-10.
+    const faultStale = typeof FAULT_SUMMARY_VERSION !== 'undefined' && existing.faultV !== FAULT_SUMMARY_VERSION;
+    if ((!existing.meas || faultStale) && canMeasure && !(sent && sent.refresh)) return { state: 'send', refresh: true, trip: existing };
     return { state: 'catalogued', trip: existing, measPending: !existing.meas && !!(sent && sent.refresh) };
   }
   if (sent && sent.site === m.site.id) return { state: 'sent', sent };
@@ -586,7 +588,7 @@ function snBarForEvent() {
       ? '✓ This event is in the site\'s trip history. Its measured values were sent and are added the next time Site Notes is open.'
       : '✓ This event is in the site\'s trip history.',
     sent: d.justNow
-      ? (d.refresh ? '↻ Sent to Site Notes again, to add its measured values.' : '➜ New trip: sent to Site Notes. It is recorded the next time Site Notes is open.')
+      ? (d.refresh ? '↻ Sent to Site Notes again, to add its measured values and fault summary.' : '➜ New trip: sent to Site Notes. It is recorded the next time Site Notes is open.')
       : `➜ Sent to Site Notes ${snEsc(String((d.sent && d.sent.t) || '').slice(0, 10))}; not recorded yet. It is recorded the next time Site Notes is open.`,
     notTrip: 'Not a trip (event report only). Nothing to record.',
     old: `Not sent: older than the ${SN_KEEP_MONTHS} months Site Notes keeps.`,

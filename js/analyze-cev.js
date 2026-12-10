@@ -575,6 +575,7 @@ function analyzeCEV(P, prevEvent) {
     return res;
   }
   const isLoadDetector = name => { const r = currentElementRole(name); return !!(r && r.role === 'load-detector'); };
+  A._currentElementRole = currentElementRole;   // fault-severity.js: skip current-present checks
 
   // ── What a physical input or latch bit means on THIS relay ──
   // SV28-style trips hinge on field inputs (IN301…IN306) and latches (LT01), and the names alone
@@ -2841,6 +2842,18 @@ function analyzeCEV(P, prevEvent) {
   // Runs last: it reads A.tripCause (to anchor on the trip instant) and the parsed 79 scheme,
   // and never feeds anything back into the trip analysis above.
   try { A.reclose = analyzeReclose(P, A); } catch (e) { A.reclose = null; console.warn('reclose analysis failed', e); }
+
+  // ── Fault current, whatever tripped it ──
+  // The headline names the element that completed the trip; a 27 timer can finish the job
+  // after a 51P saw kA of fault current (fault-severity.js). First flag, so it leads the list.
+  A.faultSeverity = null;
+  if (typeof analyzeFaultSeverity === 'function') {
+    try {
+      A.faultSeverity = analyzeFaultSeverity(P, A);
+      const f = faultSeverityFlag(A.faultSeverity, A.tripCause);
+      if (f) A.investigationFlags.unshift(f);
+    } catch (e) { console.warn('fault severity failed', e); }
+  }
 
   return A;
 }

@@ -1282,6 +1282,18 @@ details.side-note[open] summary::after { content: ' ▾'; }
 .side-flag { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--card-border); line-height: 1.5; }
 .side-flag b { display: block; font-size: 11.5px; }
 /* How this trip compares with the site's earlier trips (renderTripCompare) */
+/* Fault card (fault-severity.js): fault current through the device, whatever tripped it */
+#faultCard:empty { display: none; }
+.fault-card { margin: 2px 0 12px; border: 1px solid var(--red); border-left-width: 4px; border-radius: 6px; background: var(--red-dim); padding: 8px 12px 6px; }
+.fault-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 4px; }
+.fault-card-icon { color: #f87171; font-size: 16px; }
+.fault-card-title { color: #fecaca; font-size: 15px; font-weight: 800; letter-spacing: .02em; }
+.fault-card-chip { padding: 1px 8px; border-radius: 10px; border: 1px solid var(--red); color: #fca5a5; font-size: 11.5px; font-weight: 700; }
+.fault-card-list { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.55; color: var(--text); }
+.fault-card-list li { margin: 2px 0; }
+.fault-card-list li.fs-bad::marker { color: #f87171; }
+.fault-card-list li.fs-warn::marker { color: var(--yellow); }
+.fault-card-list b { color: #fecaca; }
 .trip-compare { display: flex; flex-direction: column; gap: 6px; margin: -4px 0 12px; }
 .trip-compare:empty { display: none; }
 .tc-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }

@@ -107,6 +107,8 @@ function renderMeasTrend() {
 // element. Severity uses the extreme in the record (multPeak), falling back to the value at the
 // trip; for an under-element a lower multiple is more severe.
 function renderTripCompare() {
+  // The fault card reads the same Site Notes match (site rating, past trips' peak currents).
+  if (typeof renderFaultCard === 'function') renderFaultCard();
   const box = document.getElementById('tripCompare');
   if (!box) return;
   box.innerHTML = '';
