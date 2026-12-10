@@ -255,10 +255,10 @@ function buildCustomAnalogChart(P, A, id, compact, heightOverride) {
   } else {
     const { slicedTraces, tripIdx, triggerIdx, cursorIdx, markAIdx, markBIdx, xOffsetMs } = sliceChartWindow(id, traces, tripIdxFull, triggerIdxFull, msPerSample, CHART_ZOOM[id]);
     svg = renderMagnitudeChartSVG(slicedTraces, {
-      width: BANNER_CHART_WIDTH, height: heightOverride || 190,
+      width: BANNER_CHART_WIDTH, height: heightOverride || ANALOG_CHART_HEIGHT,
       marginLeft: BANNER_CHART_MARGIN_LEFT, marginRight: BANNER_CHART_MARGIN_RIGHT,
       marginTop: 12, marginBottom: 22,
-      numHGrid: 4, numVGrid: 8, fontSize: 12, msPerSample, yUnit,
+      numHGrid: 6, numVGrid: 8, fontSize: 12, msPerSample, yUnit,
       forceZeroBaseline, triggerIdx, tripIdx, cursorIdx, markAIdx, markBIdx, compact: true, bg: 'var(--card)', xOffsetMs,
     });
   }

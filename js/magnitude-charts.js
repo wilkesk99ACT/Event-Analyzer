@@ -206,17 +206,25 @@ function renderMagnitudeChartSVG(traces, opts) {
   // of each other step left. Drawn under the traces' markers so the cursor box stays readable.
   let refSvg = '';
   {
-    const refFont = opts.compact ? 9.5 : 10.5;
+    // Each label is a filled tag with a border in the line's colour, sitting on the line at the
+    // right end of the plot; tags that would overlap step left.
+    const refFont = opts.compact ? 11 : 12;
+    const tagH = refFont + 7;
     const placed = [];
+    const lines = [], tags = [];
     [...refIn].sort((a, b) => b.value - a.value).forEach(r => {
       const y = yScale(r.value);
-      const w = r.label.length * refFont * 0.58 + 6;
-      let xr = marginLeft + plotW - 3;
-      for (const p of placed) if (Math.abs(p.y - y) < refFont + 1 && xr > p.xl - 4) xr = p.xl - 8;
-      placed.push({ y, xl: xr - w });
-      refSvg += `<line x1="${marginLeft}" y1="${y.toFixed(1)}" x2="${marginLeft + plotW}" y2="${y.toFixed(1)}" stroke="${r.color}" stroke-width="${r.strong ? 1.4 : 1}" stroke-dasharray="${r.strong ? '7,3' : '4,4'}" opacity="${r.strong ? 0.95 : 0.6}"/>`;
-      refSvg += `<text x="${xr.toFixed(1)}" y="${(y - 3).toFixed(1)}" text-anchor="end" font-size="${refFont}" font-weight="${r.strong ? 700 : 500}" fill="${r.color}" opacity="${r.strong ? 1 : 0.85}" paint-order="stroke" stroke="${opts.bg || 'var(--bg2)'}" stroke-width="3">${r.label}</text>`;
+      const w = r.label.length * refFont * 0.56 + 14;
+      let xr = marginLeft + plotW - 4;
+      for (let pass = 0; pass < 2; pass++)
+        for (const p of placed) if (Math.abs(p.y - y) < tagH + 2 && xr > p.xl - 6 && xr - w < p.xr + 6) xr = p.xl - 10;
+      placed.push({ y, xl: xr - w, xr });
+      const ty = Math.max(marginTop + 1, Math.min(marginTop + plotH - tagH - 1, y - tagH / 2));
+      lines.push(`<line x1="${marginLeft}" y1="${y.toFixed(1)}" x2="${marginLeft + plotW}" y2="${y.toFixed(1)}" stroke="${r.color}" stroke-width="${r.strong ? 2 : 1.2}" stroke-dasharray="${r.strong ? '9,4' : '5,5'}" opacity="${r.strong ? 1 : 0.7}"/>`);
+      tags.push(`<rect x="${(xr - w).toFixed(1)}" y="${ty.toFixed(1)}" width="${w.toFixed(1)}" height="${tagH}" rx="3" fill="rgba(6,9,15,0.92)" stroke="${r.color}" stroke-width="${r.strong ? 1.5 : 1}" opacity="${r.strong ? 1 : 0.9}"/>`
+        + `<text x="${(xr - 7).toFixed(1)}" y="${(ty + tagH / 2 + refFont * 0.36).toFixed(1)}" text-anchor="end" font-size="${refFont}" font-weight="${r.strong ? 700 : 500}" fill="${r.color}">${r.label}</text>`);
     });
+    refSvg += lines.join('') + tags.join('');
     if (refAbove.length) {
       const txt = 'Above the scale: ' + refAbove.sort((a, b) => a.value - b.value).map(r => r.label).join(' · ');
       refSvg += `<text x="${marginLeft + plotW - 3}" y="${marginTop + refFont}" text-anchor="end" font-size="${refFont}" fill="var(--text-dim)" paint-order="stroke" stroke="${opts.bg || 'var(--bg2)'}" stroke-width="3">↑ ${txt}</text>`;

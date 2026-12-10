@@ -346,6 +346,10 @@ body.dragging-file #drop-overlay { display: flex; }
 .pickup-toggle { margin-left: 10px; font-size: 10px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--text-muted); cursor: pointer; user-select: none; }
 .pickup-toggle.on { color: #fbbf24; }
 .pickup-toggle:hover { color: var(--text); }
+.pickup-key { margin-left: 12px; font-size: 11px; font-weight: 400; text-transform: none; letter-spacing: 0; color: var(--text-dim); }
+.pickup-key b { font-weight: 700; }
+.pickup-key .pk-uv { color: #fbbf24; }
+.pickup-key .pk-ov { color: #f87171; }
 
 /* ── Trip Sequence ── */
 .trip-sequence {

@@ -157,8 +157,16 @@ function sliceChartWindow(kind, fullTraces, tripIdxFull, triggerIdxFull, msPerSa
 //            quantities than this chart plots, so they are left off.
 // The element that tripped, or the overcurrent element that saw the fault, is drawn bolder.
 let SHOW_PICKUP_LINES = (() => { try { return localStorage.getItem('ea_pickup_lines') !== 'off'; } catch (e) { return true; } })();
-function pickupToggleHTML() {
-  return ` <span class="pickup-toggle${SHOW_PICKUP_LINES ? ' on' : ''}" title="Show or hide the relay's pickup levels on the current and voltage charts" onclick="event.stopPropagation(); togglePickupLines();">${SHOW_PICKUP_LINES ? '◼ pickups shown' : '◻ pickups hidden'}</span>`;
+// Height of the analog charts (current, voltage, relevant quantity, added charts): tall enough
+// that the pickup lines and their labels have room between the traces.
+const ANALOG_CHART_HEIGHT = 300;
+
+// The switch, and when the lines are on, one line saying what they mean.
+function pickupToggleHTML(kind) {
+  const key = !SHOW_PICKUP_LINES ? '' : kind === 'voltage'
+    ? 'Dashed lines = relay pickup settings. Voltage <b class="pk-uv">below an amber line</b> or <b class="pk-ov">above a red line</b> starts that element timing toward a trip. Bold line = part of this trip.'
+    : 'Dashed lines = relay pickup settings. Current <b class="pk-ov">above a red line</b> starts that element timing toward a trip. Bold line = part of this trip, or saw the fault.';
+  return ` <span class="pickup-toggle${SHOW_PICKUP_LINES ? ' on' : ''}" title="Show or hide the relay's pickup levels on the current and voltage charts" onclick="event.stopPropagation(); togglePickupLines();">${SHOW_PICKUP_LINES ? '◼ pickups shown' : '◻ pickups hidden'}</span>${key ? `<span class="pickup-key">${key}</span>` : ''}`;
 }
 function togglePickupLines() {
   SHOW_PICKUP_LINES = !SHOW_PICKUP_LINES;
@@ -184,7 +192,8 @@ function pickupRefLines(P, A, kind) {
       if (role && role.role === 'load-detector') continue;
       const v = cd.iDataIsPrimary ? r.pickup * (cd.CTR || 1) : r.pickup;
       const pri = r.pickup * (cd.CTR || 1);
-      out.push({ value: v, label: `${r.el} ${fmtPri(pri)} A`, color: '#f87171', strong: inTrip.has(r.el) || r.el === faultEl });
+      const why = inTrip.has(r.el) ? ' · in this trip' : r.el === faultEl ? ' · saw the fault' : '';
+      out.push({ value: v, label: `${r.el} pickup ${fmtPri(pri)} A — trips above${why}`, color: '#f87171', strong: !!why });
     }
   } else if (kind === 'voltage') {
     const groups = new Map();
@@ -206,7 +215,9 @@ function pickupRefLines(P, A, kind) {
       if (!strong && pu != null && (r.type === 'UV' ? pu >= 1 : pu <= 1)) continue;
       const v = secondaryVToRaw(cd, r.pickup, ptr);
       const pct = cd.VNOM ? ` (${Math.round(r.pickup / cd.VNOM * 100)}%)` : '';
-      out.push({ value: v, label: `${g.name} ${fmtPri(r.pickup * ptr / 1000)} kV${pct}`, color: r.type === 'UV' ? '#fbbf24' : '#f87171', strong });
+      const what = r.type === 'UV' ? 'undervoltage' : 'overvoltage', dir = r.type === 'UV' ? 'below' : 'above';
+      out.push({ value: v, label: `${g.name} ${what} ${fmtPri(r.pickup * ptr / 1000)} kV${pct} — trips ${dir}${strong ? ' · in this trip' : ''}`,
+        color: r.type === 'UV' ? '#fbbf24' : '#f87171', strong });
     }
   }
   return out;
@@ -237,14 +248,14 @@ function buildCurrentMagChart(P, A, compact, heightOverride) {
   if (compact) {
     const { slicedTraces, tripIdx, triggerIdx, cursorIdx, markAIdx, markBIdx, xOffsetMs } = sliceChartWindow('current', traces, tripIdxFull, triggerIdxFull, msPerSample, CHART_ZOOM.current);
     const svg = renderMagnitudeChartSVG(slicedTraces, {
-      width: BANNER_CHART_WIDTH, height: heightOverride || 190,
+      width: BANNER_CHART_WIDTH, height: heightOverride || ANALOG_CHART_HEIGHT,
       marginLeft: BANNER_CHART_MARGIN_LEFT, marginRight: BANNER_CHART_MARGIN_RIGHT,
       marginTop: 12, marginBottom: 22,
-      numHGrid: 4, numVGrid: 8, fontSize: 12, msPerSample, yUnit: unit,
+      numHGrid: 6, numVGrid: 8, fontSize: 12, msPerSample, yUnit: unit,
       forceZeroBaseline: true, triggerIdx, tripIdx, cursorIdx, markAIdx, markBIdx, compact: true, bg: 'var(--card)', xOffsetMs,
       refLines: pickupRefLines(P, A, 'current'),
     });
-    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">Current Magnitude${zoomHintHTML('current')}${pickupToggleHTML()}</div><div class="chart-svg-slot" id="chartSlot-current">${svg}</div>${analogPickerHTML('current')}</div>`;
+    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">Current Magnitude${zoomHintHTML('current')}${pickupToggleHTML('current')}</div><div class="chart-svg-slot" id="chartSlot-current">${svg}</div>${analogPickerHTML('current')}</div>`;
   }
 
   const svg = renderMagnitudeChartSVG(traces, { msPerSample, yUnit: unit, forceZeroBaseline: true, triggerIdx: triggerIdxFull, tripIdx: tripIdxFull, refLines: pickupRefLines(P, A, 'current') });
@@ -294,14 +305,14 @@ function buildVoltageMagChart(P, A, compact, heightOverride) {
   if (compact) {
     const { slicedTraces, tripIdx, triggerIdx, cursorIdx, markAIdx, markBIdx, xOffsetMs } = sliceChartWindow('voltage', traces, tripIdxFull, triggerIdxFull, msPerSample, CHART_ZOOM.voltage);
     const svg = renderMagnitudeChartSVG(slicedTraces, {
-      width: BANNER_CHART_WIDTH, height: heightOverride || 190,
+      width: BANNER_CHART_WIDTH, height: heightOverride || ANALOG_CHART_HEIGHT,
       marginLeft: BANNER_CHART_MARGIN_LEFT, marginRight: BANNER_CHART_MARGIN_RIGHT,
       marginTop: 12, marginBottom: 22,
-      numHGrid: 4, numVGrid: 8, fontSize: 12, msPerSample, yUnit: unit,
+      numHGrid: 6, numVGrid: 8, fontSize: 12, msPerSample, yUnit: unit,
       forceZeroBaseline: false, triggerIdx, tripIdx, cursorIdx, markAIdx, markBIdx, compact: true, bg: 'var(--card)', xOffsetMs,
       refLines: pickupRefLines(P, A, 'voltage'),
     });
-    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">${title}${zoomHintHTML('voltage')}${pickupToggleHTML()}</div><div class="chart-svg-slot" id="chartSlot-voltage">${svg}</div>${analogPickerHTML('voltage')}</div>`;
+    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">${title}${zoomHintHTML('voltage')}${pickupToggleHTML('voltage')}</div><div class="chart-svg-slot" id="chartSlot-voltage">${svg}</div>${analogPickerHTML('voltage')}</div>`;
   }
 
   const svg = renderMagnitudeChartSVG(traces, { msPerSample, yUnit: unit, forceZeroBaseline: false, triggerIdx: triggerIdxFull, tripIdx: tripIdxFull, refLines: pickupRefLines(P, A, 'voltage') });
@@ -544,10 +555,10 @@ function buildRelevantQuantityChart(P, A, compact, heightOverride) {
   if (compact) {
     const { slicedTraces, tripIdx, triggerIdx, cursorIdx, markAIdx, markBIdx, xOffsetMs } = sliceChartWindow('relevant', traces, tripIdxFull, triggerIdxFull, msPerSample, CHART_ZOOM.relevant);
     const svg = renderMagnitudeChartSVG(slicedTraces, {
-      width: BANNER_CHART_WIDTH, height: heightOverride || 190,
+      width: BANNER_CHART_WIDTH, height: heightOverride || ANALOG_CHART_HEIGHT,
       marginLeft: BANNER_CHART_MARGIN_LEFT, marginRight: BANNER_CHART_MARGIN_RIGHT,
       marginTop: 12, marginBottom: 22,
-      numHGrid: 4, numVGrid: 8, fontSize: 12, msPerSample, yUnit,
+      numHGrid: 6, numVGrid: 8, fontSize: 12, msPerSample, yUnit,
       forceZeroBaseline, triggerIdx, tripIdx, cursorIdx, markAIdx, markBIdx, compact: true, bg: 'var(--card)', xOffsetMs,
     });
     return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">${title}${zoomHintHTML('relevant')}</div><div class="chart-svg-slot" id="chartSlot-relevant">${svg}</div>${analogPickerHTML('relevant')}</div>`;
