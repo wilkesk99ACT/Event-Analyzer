@@ -343,6 +343,9 @@ body.dragging-file #drop-overlay { display: flex; }
   border-bottom: 1px dotted var(--accent);
 }
 .zoom-badge:hover { color: var(--text); border-bottom-color: var(--text); }
+.pickup-toggle { margin-left: 10px; font-size: 10px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--text-muted); cursor: pointer; user-select: none; }
+.pickup-toggle.on { color: #fbbf24; }
+.pickup-toggle:hover { color: var(--text); }
 
 /* ── Trip Sequence ── */
 .trip-sequence {
