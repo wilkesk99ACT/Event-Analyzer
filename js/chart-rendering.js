@@ -171,9 +171,9 @@ function pickupToggleHTML(kind) {
 function togglePickupLines() {
   SHOW_PICKUP_LINES = !SHOW_PICKUP_LINES;
   try { localStorage.setItem('ea_pickup_lines', SHOW_PICKUP_LINES ? 'on' : 'off'); } catch (e) {}
-  rerenderZoomChart('current'); rerenderZoomChart('voltage');
+  rerenderZoomChart('current'); rerenderZoomChart('voltage'); rerenderZoomChart('relevant');
 }
-function pickupRefLines(P, A, kind) {
+function pickupRefLines(P, A, kind, ppRel) {
   if (!SHOW_PICKUP_LINES || !A || !A.cursorData) return [];
   const cd = A.cursorData;
   // Elements in the trip: the trip chain (27YB2 → SV04 → SV04T → TRIP3P) and the margin's element.
@@ -211,12 +211,39 @@ function pickupRefLines(P, A, kind) {
       // An undervoltage level at or above nominal, or an overvoltage level at or below it, is a
       // "voltage is healthy / present" check in the logic, not a trip level: left off unless it
       // is the element that tripped (Goodfarm: 59Y1 at 95%, 27Y3 at 110%).
-      const pu = cd.VNOM ? r.pickup / cd.VNOM : null;
+      const base = vnomBaseSec(cd, r.kind);
+      const pu = base ? r.pickup / base : null;
       if (!strong && pu != null && (r.type === 'UV' ? pu >= 1 : pu <= 1)) continue;
       const v = secondaryVToRaw(cd, r.pickup, ptr);
-      const pct = cd.VNOM ? ` (${Math.round(r.pickup / cd.VNOM * 100)}%)` : '';
+      const pct = base ? ` (${Math.round(r.pickup / base * 100)}%)` : '';
       const what = r.type === 'UV' ? 'undervoltage' : 'overvoltage', dir = r.type === 'UV' ? 'below' : 'above';
       out.push({ value: v, label: `${g.name} ${what} ${fmtPri(r.pickup * ptr / 1000)} kV${pct} — trips ${dir}${strong ? ' · in this trip' : ''}`,
+        color: r.type === 'UV' ? '#fbbf24' : '#f87171', strong, keep: true });
+    }
+  } else if (kind === 'voltagePP' && ppRel) {
+    // Phase-to-phase levels on the chosen terminal, one line per level (27YAB1/BC1/CA1 share a
+    // pickup → "27YPP1"). The element(s) that made this chart relevant are drawn bold, and a
+    // level is kept even if it sits at a "healthy check" height when it is one of those.
+    const groups = new Map();
+    for (const r of A.voltageRows || []) {
+      if (r.term !== ppRel.term || !PP_KINDS.includes(r.kind) || !(r.pickup > 0)) continue;
+      const name = r.element.replace(/^(27|59)([YZ]?)(AB|BC|CA|PP)(\d)$/, '$1$2PP$4');
+      const key = name + '|' + r.type + '|' + r.pickup;
+      const g = groups.get(key) || { name, row: r, els: [] };
+      g.els.push(r.element);
+      groups.set(key, g);
+    }
+    for (const g of groups.values()) {
+      const r = g.row, ptr = (r.term === 'Y' ? cd.PTRY : cd.PTRZ) || 1;
+      const strong = g.els.some(e => ppRel.elements.has(e) || inTrip.has(e));
+      const base = vnomBaseSec(cd, r.kind);
+      const pu = base ? r.pickup / base : null;
+      if (!strong && pu != null && (r.type === 'UV' ? pu >= 1 : pu <= 1)) continue;
+      const pct = base ? ` (${(r.pickup / base * 100).toFixed(base && Math.abs(r.pickup / base * 100 - Math.round(r.pickup / base * 100)) > 0.05 ? 1 : 0)}%)` : '';
+      const what = r.type === 'UV' ? 'undervoltage' : 'overvoltage', dir = r.type === 'UV' ? 'below' : 'above';
+      const hits = g.els.filter(e => ppRel.elements.has(e));
+      out.push({ value: secondaryVToRaw(cd, r.pickup, ptr),
+        label: `${g.name} ${what} ${fmtPri(r.pickup * ptr / 1000)} kV${pct} — trips ${dir}${hits.length ? ` · ${hits.join(', ')} picked up` : strong ? ' · in this trip' : ''}`,
         color: r.type === 'UV' ? '#fbbf24' : '#f87171', strong, keep: true });
     }
   }
@@ -477,10 +504,38 @@ function renderBooleanFlagsSVG(rows, opts, P) {
 // overvoltage trip can have all three phase voltages sitting near nominal right up to
 // the trip. This panel shows whichever derived quantity actually corresponds to
 // A.tripCause.family, computed fresh from the same raw analog samples.
+// Phase-to-phase voltage elements that matter for this record: in the trip chain, at the root of
+// a blocked close (Heinsohn 1A 10186: 27YCA1, Vca a hair under its 95% pickup, while all three
+// phase-to-neutral voltages sat comfortably inside their own pickups), or — on a record with no
+// trip — picked up at some point in it. Returns { term: 'Y'|'Z', elements: Set } or null.
+const PP_KINDS = ['ab', 'bc', 'ca', 'minPP', 'maxPP'];
+function ppVoltageRelevance(P, A) {
+  const rows = (A && A.voltageRows) || [];
+  const ppRows = rows.filter(r => PP_KINDS.includes(r.kind) && r.pickup > 0);
+  if (!ppRows.length || !A.cursorData || !A.cursorData.voltage) return null;
+  const byEl = new Map(ppRows.map(r => [r.element, r]));
+  const hit = new Set();
+  const chain = ((A.tripCause && A.tripCause.causeChain) || []).map(c => String((c && (c.label || c)) || '').replace(/T$/, ''));
+  [...chain, A.tripCause && A.tripCause.immediateCause, A.tripMargin && A.tripMargin.element]
+    .forEach(n => { if (n && byEl.has(String(n).replace(/T$/, ''))) hit.add(String(n).replace(/T$/, '')); });
+  const cr = A.closeReadiness;
+  ((cr && cr.commands) || []).forEach(c => ((c.rootCause && c.rootCause.elements) || []).forEach(e => { if (byEl.has(e.element)) hit.add(e.element); }));
+  const hasTripChain = !!(A.tripCause && A.tripCause.causeChain && A.tripCause.causeChain.length);
+  if (!hit.size && !hasTripChain) {
+    const asserted = new Set(P.initialDigitalState || []);
+    (P.digitalTransitions || []).forEach(t => t.changes.forEach(ch => { if (ch.asserted) asserted.add(ch.label); }));
+    ppRows.forEach(r => { if (asserted.has(r.element)) hit.add(r.element); });
+  }
+  if (!hit.size) return null;
+  const term = [...hit].map(e => byEl.get(e).term).includes('Y') ? 'Y' : 'Z';
+  return { term, elements: hit };
+}
+
 function buildRelevantQuantityChart(P, A, compact, heightOverride) {
   const data = P.analogData || [];
   const family = A?.tripCause?.family;
-  if (!data.length || !family) return '';
+  const ppRel = !family ? ppVoltageRelevance(P, A) : null;
+  if (!data.length || (!family && !ppRel)) return '';
 
   const samplesPerCycle = P.eventInfo.samPerCycA || 32;
   const MAGS = P.magScale || 1;
@@ -536,6 +591,27 @@ function buildRelevantQuantityChart(P, A, compact, heightOverride) {
     forceZeroBaseline = false;
     note = 'Frequency as tracked by the relay. Monitored by 81D and 81R.';
   }
+  let refLines = [];
+  if (ppRel) {
+    // Same series the Protection tab compares phase-to-phase pickups against (chart units).
+    const tv = A.cursorData.voltage[ppRel.term === 'Y' ? 'yTerminal' : 'zTerminal'] || {};
+    const t = ppRel.term;
+    [['ab', 'VAB', '#f59e0b'], ['bc', 'VBC', '#06b6d4'], ['ca', 'VCA', '#e879f9']].forEach(([k, lbl, color]) => {
+      if (!tv[k] || !tv[k].length) return;
+      // The phase-difference series reads 0 until its first full cycle; those zeros are the RMS
+      // window filling, not a dead bus, and they would drag the scale down to zero.
+      const vals = tv[k].slice();
+      const first = vals.findIndex(v => v > 0);
+      if (first > 0 && first <= samplesPerCycle * 2) for (let i = 0; i < first; i++) vals[i] = vals[first];
+      traces.push({ label: `${lbl}.Mag`, color, values: vals });
+    });
+    if (!traces.length) return '';
+    title = `Phase-to-Phase Voltage (${t} terminal)`;
+    yUnit = detectChannelUnit(P, t === 'Y' ? ['VA', 'VAY', 'VB', 'VBY'] : ['VAZ', 'VBZ'], 'V');
+    forceZeroBaseline = false;
+    note = `Shown because ${[...ppRel.elements].join(', ')} ${ppRel.elements.size > 1 ? 'are' : 'is'} a phase-to-phase element that matters here; the phase-to-neutral chart can look healthy while one of these is past its pickup.`;
+    refLines = pickupRefLines(P, A, 'voltagePP', ppRel);
+  }
 
   if (!traces.length) return '';
 
@@ -560,11 +636,12 @@ function buildRelevantQuantityChart(P, A, compact, heightOverride) {
       marginTop: 12, marginBottom: 22,
       numHGrid: 6, numVGrid: 8, fontSize: 12, msPerSample, yUnit,
       forceZeroBaseline, triggerIdx, tripIdx, cursorIdx, markAIdx, markBIdx, compact: true, bg: 'var(--card)', xOffsetMs,
+      refLines,
     });
-    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">${title}${zoomHintHTML('relevant')}</div><div class="chart-svg-slot" id="chartSlot-relevant">${svg}</div>${analogPickerHTML('relevant')}</div>`;
+    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">${title}${zoomHintHTML('relevant')}${ppRel ? pickupToggleHTML('voltage') : ''}</div><div class="chart-svg-slot" id="chartSlot-relevant">${svg}</div>${ppRel ? `<div style="font-size:11px;color:var(--text-muted);margin:2px 0 4px;">${note}</div>` : ''}${analogPickerHTML('relevant')}</div>`;
   }
 
-  const svg = renderMagnitudeChartSVG(traces, { msPerSample, yUnit, forceZeroBaseline, triggerIdx: triggerIdxFull, tripIdx: tripIdxFull });
+  const svg = renderMagnitudeChartSVG(traces, { msPerSample, yUnit, forceZeroBaseline, triggerIdx: triggerIdxFull, tripIdx: tripIdxFull, refLines });
   return `<div class="card blue-accent"><div class="card-header">🎯 ${title}</div>${svg}
     <div style="margin-top:8px;font-size:11px;color:var(--text-muted)">${note}</div>
   </div>`;

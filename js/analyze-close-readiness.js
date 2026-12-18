@@ -535,6 +535,21 @@ function analyzeCloseReadiness(P, A, present) {
     }
     cmd.aux = rsAuxOutputs(P, K, base, sim.synth);
     cmd.verdict = rsCommandVerdict(cmd, K, P, trace);
+    // Lead with the measured condition when the blockers come down to one (27YCA1 picked up),
+    // rather than leaving the reader to walk SV08 → SV09T → CL3P / LT10 themselves.
+    if (!present && /^(rejected|cl-waits-external|output-blocked|waits-external)$/.test(cmd.outcome)) {
+      try {
+        const rc = crRootCause(P, A, cmd);
+        if (rc) {
+          cmd.rootCause = rc;
+          cmd.rootCauseText = crRootCauseText(P, { clName: K.clName }, rc);
+          const kind = e => `${e.quantity} ${e.type === 'UV' ? 'undervoltage' : e.type === 'OV' ? 'overvoltage' : ''}`.trim();
+          cmd.verdict = { ...cmd.verdict,
+            headline: `${cmd.verdict.headline.split(' — ')[0]} — ${rc.elements.map(e => `${e.element} (${kind(e)})`).join(', ')} is holding the close off`,
+            detail: `${cmd.rootCauseText} ${cmd.verdict.detail}` };
+        }
+      } catch (e) { console.warn('close root cause failed', e); }
+    }
     out.commands.push(cmd);
   }
   if (!out.commands.length) return null;
@@ -728,15 +743,168 @@ function buildCloseReadinessBannerBlock(P, A, compact) {
   const R = A && A.closeReadiness;
   if (!R || !R.verdict) return '';
   const c = ctTone(R.verdict.tone);
+  const why = crBlockerLines(P, R);
+  const main = (R.commands || [])[0];
+  const rootHTML = main && main.rootCauseText
+    ? `<div style="margin-top:6px;padding:5px 8px;border-left:3px solid ${c};background:rgba(255,255,255,0.04);font-size:12px;line-height:1.45;color:var(--text);">${ctEsc(main.rootCauseText).replace(/^Root cause:/, '<b>Root cause:</b>')}</div>` : '';
+  const whyHTML = rootHTML + (why.length
+    ? `<div style="margin-top:5px;font-size:11.5px;line-height:1.45;color:var(--text-dim);">${rootHTML ? '<div style="margin:2px 0;color:var(--text-muted);">Bits holding the close off:</div>' : ''}${why.map(l => `<div style="margin:2px 0;">• ${l}</div>`).join('')}</div>` : '');
+  const link = `<span class="side-note-link" onclick="crOpenDiagnostics()">Details</span>`;
   if (compact) {
     return `<div class="side-note" style="border-left-color:${c};" title="More in the Diagnostics tab">
       <div class="side-note-k">🔮 If a close were sent now${R.present ? ' 📷' : ''}</div>
       <div class="side-note-v" style="color:${c};">${ctEsc(R.verdict.headline)}</div>
+      ${whyHTML}
+      <div class="side-note-s">${link}</div>
     </div>`;
   }
   return `<div style="margin-top:14px;border:1px solid ${c};border-radius:8px;padding:10px 14px;">
     <div style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-muted);">🔮 If a close were sent now${R.present ? ` — 📷 faceplate ${ctEsc(crWhen(R.present.capturedAt))}` : ''}</div>
     <div style="font-size:13px;font-weight:700;color:${c};margin-top:4px;">${ctEsc(R.verdict.headline)}</div>
-    <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px;">See the Close Readiness card in the Diagnostics tab.</div>
+    ${whyHTML}
+    <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px;">${link} — the Close Readiness card in the Diagnostics tab.</div>
   </div>`;
+}
+
+// ── Root cause: the measured condition underneath the blockers ──
+// "SV08 is on, LT10 is on" names logic. What the operator needs is the condition behind it:
+// at Heinsohn 1A (10186) 27YCA1 — C-A voltage a hair under its 95% undervoltage pickup — kept
+// SV08 (block close) on, so SV09T never got its 5 minutes clear; SV09T supervises the close
+// (CL3P) AND the only reset of LT10. Walk each blocker down to protection elements that are
+// picked up at the end of the record, and remember the timer and latches on the way.
+function crRootCause(P, A, cmd) {
+  if (!cmd || !A || typeof rcMeasuredForElement !== 'function') return null;
+  const last = ctLastIdx(P);
+  const list = (cmd.outcome === 'rejected' || cmd.outcome === 'cl-waits-external') ? (cmd.clBlockers || []) : (cmd.outBlockers || []);
+  const elements = new Map();    // element -> measured facts
+  const via = new Set(), timers = new Map(), latches = new Set();
+  const memo = new Map();        // 'on:X' / 'off:X' -> whether a measured element was found under it
+  const timerFor = (name) => {
+    const sv = ctSv(P, name); const freq = (P.eventInfo && P.eventInfo.freq) || 60;
+    if (sv && !timers.has(name)) timers.set(name, sv.pickupDelay / freq * 1000);
+  };
+  const remember = (key, fn) => {
+    if (memo.has(key)) return memo.get(key);
+    memo.set(key, false);        // cycle guard
+    const r = fn(); memo.set(key, r); return r;
+  };
+  // `name` is ON and should be off: what measured element is holding it on?
+  const holdingOn = (name, depth) => depth > 4 ? false : remember('on:' + name, () => {
+    const meas = rcMeasuredForElement(P, A, name, last);
+    if (meas) { if (meas.asserted) { elements.set(name, meas); return true; } return false; }
+    if (!/^SV\d+$/.test(name)) return false;
+    let found = false;
+    ctOnVia(P, name).forEach(br => {
+      const a = ctAst(br);
+      (a.node ? llgCollectLeaves(a.node) : []).filter(l => !/\bNOT\b/.test(l.mod || '')).forEach(l => { if (holdingOn(l.name, depth + 1)) found = true; });
+    });
+    if (found) via.add(name);
+    return found;
+  });
+  // `name` is OFF and should be on: what holds it off?
+  const holdingOff = (name, depth) => depth > 4 ? false : remember('off:' + name, () => {
+    const sv = ctSv(P, name);
+    if (!sv) return false;
+    const a = ctAst(sv.equation);
+    if (!a.node) return false;
+    const why = ctWhyNeverTrue(P, a.node, [last], a.comparisons, 0, new Set([name.replace(/T$/, '')]));
+    let found = false;
+    ctRootBlockers(why).forEach(b => {
+      if (b.negated && b.name ? holdingOn(b.name, depth + 1) : (b.name && /^SV\d+T?$/.test(b.name) && holdingOff(b.name, depth + 1))) found = true;
+    });
+    if (found && /T$/.test(name)) timerFor(name);
+    return found;
+  });
+  list.forEach(b => {
+    if (!b.name) return;
+    if (b.negated && b.latch) {
+      // A latch that can't reset: follow what its reset is missing.
+      const r = ctAst(b.latch.reset || '');
+      let found = false;
+      if (r.node) llgFlatten(r.node, 'OR').forEach(br => llgFlatten(br, 'AND').forEach(o => {
+        if (o.op === 'VAR' && /^SV\d+T$/.test(o.name) && !ctEvalAt(P, o, last, r.comparisons).v && holdingOff(o.name, 1)) found = true;
+        if (o.op === 'NOT' && o.c && o.c.op === 'VAR' && holdingOn(o.c.name, 1)) found = true;
+      }));
+      if (found) latches.add(b.name);
+    } else if (b.negated) {
+      if (holdingOn(b.name, 0)) (b.route || []).filter(r => /^SV\d+T$/.test(r)).forEach(timerFor);
+    } else if (/^SV\d+T?$/.test(b.name)) holdingOff(b.name, 0);
+  });
+  if (!elements.size) return null;
+  return { elements: [...elements.values()], via: [...via], timers: [...timers].map(([name, ms]) => ({ name, ms })), latches: [...latches] };
+}
+function crElementPhrase(P, e) {
+  const kind = e.type === 'UV' ? 'undervoltage' : e.type === 'OV' ? 'overvoltage' : String(e.type || '').toLowerCase();
+  const v = (kv, sec) => kv != null ? `${kv.toFixed(2)} kV` : `${sec.toFixed(2)} V sec`;
+  const pct = (p) => p != null ? ` (${p.toFixed(1)}%)` : '';
+  const rises = ctRecorded(P, e.element) ? ctRises(P, e.element) : 0;
+  return `${e.element} (${e.quantity} ${kind}) is picked up — ${e.term}-terminal ${e.quantity} is ${v(e.measuredKv, e.measuredSec)}${pct(e.measuredPct)}, ${e.type === 'UV' ? 'below' : 'above'} its ${v(e.pickupKv, e.pickupSec)}${pct(e.pickupPct)} pickup${rises >= 2 ? `; it came on ${rises} times in this record` : ''}`;
+}
+function crRootCauseText(P, R, rc) {
+  const els = rc.elements.map(e => crElementPhrase(P, e)).join('; ');
+  const t = rc.timers[0];
+  const viaTxt = rc.via.length ? ` It keeps ${rc.via.map(n => rcGloss(P, n)).join(' and ')} on` : '';
+  const timerTxt = t ? (viaTxt ? `, so ${t.name} can't time out (it needs ${ctFmtMs(t.ms)} with it clear)` : ` It keeps ${t.name} from timing out (it needs ${ctFmtMs(t.ms)} with it clear)`) : '';
+  const what = [`${R.clName} cannot assert`].concat(rc.latches.map(l => `${l} cannot be reset`)).join(' and ');
+  const clear = rc.elements.map(e => `${e.quantity} ${e.type === 'UV' ? 'rises above' : 'falls below'} ${e.pickupKv != null ? `${e.pickupKv.toFixed(2)} kV` : `${e.pickupSec.toFixed(2)} V sec`}`).join(' and ');
+  const after = rc.latches.length ? `; then a close command resets ${rc.latches.join(', ')} (send it again if that one does not close)` : '';
+  return `Root cause: ${els}.${viaTxt}${timerTxt}${viaTxt || timerTxt ? ', and while that lasts' : ' While it is picked up'} ${what}. The close can work once ${clear}${t ? ` and stays there for ${ctFmtMs(t.ms)}` : ''}${after}.`;
+}
+
+function crOpenDiagnostics() {
+  const btn = document.querySelector('.tab-btn[data-tab="diagnostics"]');
+  if (btn) { btn.click(); btn.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+}
+
+// One short line per bit holding the close off, for the side box under the headline. Taken from
+// the first command (the rest share the same supervision), deduped, most useful first: latches
+// set against the close, then whatever holds a timer or SV off, then anything else.
+function crBlockerLines(P, R) {
+  const cmd = (R.commands || [])[0];
+  if (!cmd) return [];
+  const list = (cmd.outcome === 'rejected' || cmd.outcome === 'cl-waits-external') ? (cmd.clBlockers || [])
+    : (cmd.outBlockers || []);
+  const seen = new Set();
+  const lines = [];
+  const name = n => `<b style="font-family:var(--mono);color:var(--text);">${ctEsc(n)}</b>`;
+  const order = b => (b.latch && b.negated ? 0 : b.negated ? 1 : 2);
+  list.slice().sort((a, b) => order(a) - order(b)).forEach(b => {
+    if (!b.name || seen.has(b.name)) return;
+    // An operator command that did not happen is the command itself, not a blocker.
+    if (b.cls && b.cls.cls === 'operator' && !b.negated) return;
+    seen.add(b.name);
+    let t;
+    if (b.negated && b.latch) {
+      const st = ctLatchStory(P, b.name);
+      t = `${name(b.name)} is on${b.latch.comment ? ` (${ctEsc(b.latch.comment.toLowerCase())})` : ''} — the close needs it off.`;
+      if (st && st.reset) {
+        const ready = st.resetPaths.find(p => !p.missing.length);
+        if (ready) t += ` It resets on ${ctEsc(st.reset)}, which can happen now.`;
+        else {
+          const holds = st.resetPaths.flatMap(p => p.missing.map(m => m.split(' — ')[0].split(' is ')[0]));
+          t += ` Resets only on ${ctEsc(st.reset)}; ${holds.map(h => ctEsc(h)).join(', ')} ${holds.length > 1 ? 'are' : 'is'} not on yet.`;
+        }
+      }
+      if (st && st.setOnNow.length) t += ` It would set again at once (${ctEsc(st.setOnNow.join(', '))} on).`;
+    } else if (b.negated) {
+      const via = ctOnVia(P, b.name);
+      const rises = ctRecorded(P, b.name) ? ctRises(P, b.name) : 0;
+      t = `${name(b.name)} is on${via.length ? ` via ${via.map(v => name(v)).join(', ')}` : ''}${rises >= 2 ? `, on/off ${rises}× in this record` : ''}`;
+      const sv = ctSv(P, b.name);
+      if (sv && ctComment(sv.equation)) t += ` (${ctEsc(ctComment(sv.equation).toLowerCase())})`;
+      // It sits under a timer: say which one it keeps from running out.
+      const timer = (b.route || []).find(r => /^SV\d+T$/.test(r));
+      if (timer) {
+        const tsv = ctSv(P, timer);
+        const freq = (P.eventInfo && P.eventInfo.freq) || 60;
+        t += ` — keeps ${name(timer)} from timing out${tsv ? ` (needs ${ctFmtMs(tsv.pickupDelay / freq * 1000)} clear)` : ''}.`;
+      } else t += ' — the close needs it off.';
+    } else if (b.kind === 'timer-not-expired') {
+      t = `${name(b.name)} has not timed out${ctTimerNote(P, b.name).replace(/^ — \S+/, ':')}.`;
+    } else {
+      t = ctEsc(ctBlockerPhrase(b, P)).replace(/^(\S+)/, (m) => name(m)) + '.';
+    }
+    lines.push(t);
+  });
+  return lines.slice(0, 5);
 }

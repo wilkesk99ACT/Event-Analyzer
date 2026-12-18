@@ -441,6 +441,14 @@ function secondaryVToRaw(cd, secondaryV, ptr) {
 // exact units and value that chart shows at that same instant. The pickup (a secondary-V
 // setting) is converted the other direction into that same chart-native basis for direct
 // side-by-side comparison, in addition to the secondary-V figure used for the assert decision.
+// Nominal secondary voltage in the same basis as an element of this kind (phase or
+// phase-to-phase). VNOM itself is phase-to-neutral on the 651R and phase-to-phase on the 751.
+function vnomBaseSec(cd, kind) {
+  const v = cd && cd.VNOM;
+  if (!v) return null;
+  const pp = /^(ab|bc|ca|minPP|maxPP)$/.test(kind || '');
+  return cd.vnomIsLL ? (pp ? v : v / Math.sqrt(3)) : (pp ? v * Math.sqrt(3) : v);
+}
 function evalVoltRowAtIdx(A, row, idx) {
   const cd = A.cursorData;
   const ptr = row.term === 'Y' ? cd.PTRY : cd.PTRZ;
@@ -449,7 +457,10 @@ function evalVoltRowAtIdx(A, row, idx) {
   const secV = rawToSecondaryV(cd, raw, ptr);
   const pickupChart = secondaryVToRaw(cd, row.pickup, ptr);
   const asserted = row.type === 'UV' ? secV < row.pickup : secV > row.pickup;
-  const pct = (row.pickup / (cd.VNOM || 1) * 100).toFixed(1);
+  // VNOM is phase-to-neutral; a phase-to-phase element's pickup is a share of VNOM × √3
+  // (27YCA1 149.54 V on VNOM 90.87 V is 95%, not 165%).
+  const vBase = vnomBaseSec(cd, row.kind) || 1;
+  const pct = (row.pickup / vBase * 100).toFixed(1);
   // Primary kV first (as SynchroWAVe shows it), then the secondary setting (as QuickSet shows it).
   // The chart figure is added only when the chart plots something other than primary.
   const kvPri = sec => fmtPri(sec * (ptr || 1) / 1000);

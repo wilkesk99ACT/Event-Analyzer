@@ -127,6 +127,9 @@ function analyzeCEV(P, prevEvent) {
   // never drift out of sync with each other.
   A.cursorData = {
     CTR, PTRY, PTRZ, VNOM, freq,
+    // VNOM is phase-to-phase on the 751 and phase-to-neutral on the 651R (see faceplate.js).
+    // Some files carry a bare "FID"; the 751's 27P/59P element names give it away too.
+    vnomIsLL: /751/.test(String(P.fid || '')) || /(?:^|\s)(?:27|59)P1P\s*:=/m.test(P.settingsText || ''),
     isPrimaryDataV, voltChannelIsKV, iDataIsPrimary, magScale: MAGS,
     // Kept so evalOcRowAtIdx can resolve torque-control equations against the record's own
     // relay-word bits at whatever instant the cursor sits on.

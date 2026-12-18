@@ -817,10 +817,13 @@ function rcMeasuredForElement(P, A, element, idx) {
   const i = Math.max(0, Math.min(arr.length - 1, idx | 0));
   const raw = arr[i] || 0;
   const secV = rawToSecondaryV(cd, raw, row.term === 'Y' ? cd.PTRY : cd.PTRZ);
-  const vnom = cd.VNOM || 0;
+  // Nominal in the element's own basis (phase or phase-to-phase; 651R vs 751 VNOM).
+  const vnom = (typeof vnomBaseSec === 'function' ? vnomBaseSec(cd, row.kind) : cd.VNOM) || 0;
+  const ptr = (row.term === 'Y' ? cd.PTRY : cd.PTRZ) || null;
   return {
     kind: 'element', element, term: row.term, quantity: RC_KIND_LABEL[row.kind] || row.kind,
     type: row.type, pickupSec: row.pickup, measuredSec: secV,
+    pickupKv: ptr ? row.pickup * ptr / 1000 : null, measuredKv: ptr ? secV * ptr / 1000 : null,
     pickupPct: vnom ? row.pickup / vnom * 100 : null,
     measuredPct: vnom ? secV / vnom * 100 : null,
     asserted: row.type === 'UV' ? secV < row.pickup : secV > row.pickup,
@@ -892,7 +895,7 @@ function rcResolveTermText(P, A, name, idx) {
     if (p.kind === 'compare') {
       return `${p.lhs} measures ${p.measured.toFixed(2)}${p.unit}, ${p.holds ? 'inside' : 'outside'} the ${p.op} ${p.rhs} (${p.rhsVal}${p.unit}) limit`;
     }
-    const pct = p.measuredPct != null ? ` (${p.measuredPct.toFixed(1)}% of VNOM)` : '';
+    const pct = p.measuredPct != null ? ` (${p.measuredPct.toFixed(1)}% of nominal)` : '';
     const ppct = p.pickupPct != null ? ` (${p.pickupPct.toFixed(1)}%)` : '';
     return `${p.element} ${p.asserted ? 'is picked up' : 'is not picked up'} — ${p.term}-terminal ${p.quantity} measures ${p.measuredSec.toFixed(2)} V sec${pct}, ${p.asserted ? (p.type === 'UV' ? 'below' : 'above') : (p.type === 'UV' ? 'at or above' : 'at or below')} its ${p.pickupSec.toFixed(2)} V${ppct} pickup`;
   };
