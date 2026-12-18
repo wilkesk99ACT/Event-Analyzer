@@ -730,7 +730,14 @@ function refreshSVFlagsChart() {
   if (!PARSED || !ANALYSIS) return;
   const slot = document.getElementById('chartSlot-svflags');
   const html = buildSVFlagsChart(PARSED, ANALYSIS, true);
-  if (!slot || !html) { if (typeof renderBanner === 'function') renderBanner(); return; }
+  // No slot yet (the empty "Digital Bits" panel had no chart until the first pick), or the last
+  // pin was just removed and the chart goes back to that panel: rebuild the banner.
+  if (!slot || !html || !html.includes('id="chartSlot-svflags"')) {
+    if (typeof renderBanner === 'function') renderBanner({ keepPicks: true });
+    // Keep the picker open across the rebuild so several bits can be picked in a row.
+    if (EXTRA_FLAG_BITS.length && typeof toggleFlagBitDropdown === 'function') toggleFlagBitDropdown();
+    return;
+  }
   const svgM = html.match(/<div class="chart-svg-slot"[^>]*>([\s\S]*?)<\/div>\s*(?=<div class="svflags-bit-bar"|<div class="sv-legend")/);
   if (svgM) slot.innerHTML = svgM[1];
   // Chips only — never the surrounding bar, so the dropdown stays open across picks.

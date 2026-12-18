@@ -171,7 +171,9 @@ function getTripRelevantLabels(P, A) {
 // mark these as "already shown" instead of letting a click on one look like it did nothing.
 function svflagsBaseLabels(P, A) {
   const cause = A?.tripCause;
-  if (!cause || !cause.causeChain?.length) return [];
+  // No trip chain (a TRIG snapshot taken to see why a close fails): the close logic is the
+  // question, so its terms and whatever is blocking it are the chart's default rows.
+  if (!cause || !cause.causeChain?.length) return svflagsCloseSuggestions(P, A);
   const seen = new Set();
   const labels = cause.causeChain.map(c => c.label).filter(l => { if (seen.has(l)) return false; seen.add(l); return true; });
   [cause.immediateCause, cause.causeChain[cause.causeChain.length - 1]?.label].filter(Boolean)
@@ -191,13 +193,57 @@ function svflagsBaseLabels(P, A) {
   return labels;
 }
 
+// Recorded bits worth plotting when there is no trip chain: the close equation's own terms and
+// whatever close readiness found blocking it, plus the elements holding those blockers on
+// (SV08 → 27YCA1). On a TRIG record taken to see why a close fails, that is the question.
+function svflagsCloseSuggestions(P, A) {
+  const cr = A && A.closeReadiness;
+  if (!cr || !cr.clEq) return [];
+  const recorded = new Set((P.digitalLabels || []).filter(l => l && l !== '*'));
+  const out = [];
+  const add = l => { if (l && recorded.has(l) && !out.includes(l)) out.push(l); };
+  try { llgCollectLeaves(llgParse(llgTokenize(String(cr.clEq).split('#')[0]))).forEach(x => add(x.name)); } catch (e) { /* best effort */ }
+  (cr.commands || []).forEach(c => (c.clBlockers || []).forEach(b => {
+    add(b.name);
+    const m = /^SV(\d+)T$/.exec(b.name || ''); if (m) add(`SV${m[1]}`);
+    if (typeof ctOnVia === 'function') ctOnVia(P, b.name).forEach(add);
+  }));
+  // Timer inputs of anything on the list (SV09T → SV09), and what holds those on.
+  out.slice().forEach(l => {
+    const m = /^SV(\d+)T$/.exec(l);
+    if (m) { add(`SV${m[1]}`); if (typeof ctOnVia === 'function') ctOnVia(P, `SV${m[1]}`).forEach(add); }
+    if (/^SV\d+$/.test(l) && typeof ctOnVia === 'function') ctOnVia(P, l).forEach(add);
+  });
+  return out;
+}
+function addSuggestedFlagBits() {
+  if (!PARSED || !ANALYSIS) return;
+  svflagsCloseSuggestions(PARSED, ANALYSIS).forEach(l => { if (!EXTRA_FLAG_BITS.includes(l)) EXTRA_FLAG_BITS.push(l); });
+  if (typeof renderBanner === 'function') renderBanner({ keepPicks: true });
+}
+function svflagsEmptyHTML(P, A, compact) {
+  if (typeof SVFLAGS_HIDE_PICKER !== 'undefined' && SVFLAGS_HIDE_PICKER) return '';
+  const sugg = svflagsCloseSuggestions(P, A);
+  const suggBtn = sugg.length
+    ? `<button type="button" class="charted-bit-btn" style="margin-left:6px;" title="${sugg.join(', ')}" onclick="event.stopPropagation(); addSuggestedFlagBits();">+ Close logic bits (${sugg.length})</button>` : '';
+  const body = `<div style="font-size:11px;color:var(--text-muted);padding:6px 2px;">No trip chain in this record, so no bits are plotted by default. Use <b>+ Add bit</b> to chart any recorded bit${sugg.length ? ', or add the bits the close depends on' : ''}.</div>
+    <div style="display:flex;align-items:flex-start;flex-wrap:wrap;gap:4px;">${svflagsPickerHTML(P, A)}${suggBtn}</div>`;
+  if (compact) return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">Digital Bits</div>${body}</div>`;
+  return `<div class="card blue-accent"><div class="card-header">🔗 Digital Bits</div>${body}</div>`;
+}
+
 function buildSVFlagsChart(P, A, compact) {
   const data = P.analogData || [];
   const cause = A?.tripCause;
   // A pinned bit is reason enough to draw the chart even when no trip cause resolved — that case
   // (an ER-only record, or logic this build can't resolve) is exactly when manually plotting a
   // few bits is the only way to see the sequence at all.
-  if (!data.length || (!(cause && cause.causeChain?.length) && !EXTRA_FLAG_BITS.length)) return '';
+  if (!data.length) return '';
+  // No trip chain and nothing pinned yet (a TRIG snapshot, an ER-only record): offer the chart
+  // empty, with the bit picker, instead of leaving no way to plot anything.
+  const closeMode = !(cause && cause.causeChain?.length);
+  if (closeMode && !EXTRA_FLAG_BITS.length && !svflagsCloseSuggestions(P, A).length) return svflagsEmptyHTML(P, A, compact);
+  const chartTitle = closeMode ? 'Close Logic Bits' : 'SV / Trip Chain Flags';
 
   const samplesPerCycle = P.eventInfo.samPerCycA || 32;
   const msPerSample = 1000 / ((P.eventInfo.freq || 60) * samplesPerCycle);
@@ -238,7 +284,7 @@ function buildSVFlagsChart(P, A, compact) {
     return !(m && labels.includes(`SV${m[1]}`));
   });
   const pinnedNote = pinnedSet.size
-    ? `<span class="sv-legend-item svflags-legend-note">Amber rows were added by you; not part of the trip cause.</span>` : '';
+    ? `<span class="sv-legend-item svflags-legend-note">Amber rows were added by you; not part of the ${closeMode ? 'close logic' : 'trip cause'}.</span>` : '';
   const legendHTML = `<div class="sv-legend">${legendLabels.map(l => {
     const svM = l.match(/^SV(\d+)T?$/);
     const sv = svM ? (P.svSettings || []).find(s => s.num === parseInt(svM[1])) : null;
@@ -277,11 +323,11 @@ function buildSVFlagsChart(P, A, compact) {
       marginTop: 12, marginBottom: 24,
       rowH: 30, numVGrid: 8, fontSize: 12, totalMs, startMs, endMs, triggerMs, tripMs, cursorMs, markAMs, markBMs, compact: true, bg: 'var(--card)',
     }, P);
-    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">SV / Trip Chain Flags${zoomHintHTML('svflags')}</div><div class="chart-svg-slot" id="chartSlot-svflags">${svg}</div>${svflagsPickerHTML(P, A)}${legendHTML}</div>`;
+    return `<div class="banner-mini-chart"><div class="banner-mini-chart-title">${chartTitle}${zoomHintHTML('svflags')}</div><div class="chart-svg-slot" id="chartSlot-svflags">${svg}</div>${svflagsPickerHTML(P, A)}${legendHTML}</div>`;
   }
 
   const svg = renderBooleanFlagsSVG(rows, { totalMs, triggerMs, tripMs, marginLeft: 110 }, P);
-  return `<div class="card blue-accent"><div class="card-header">🔗 SV / Trip Chain Flags</div>${svg}${svflagsPickerHTML(P, A)}${legendHTML}
+  return `<div class="card blue-accent"><div class="card-header">🔗 ${chartTitle}</div>${svg}${svflagsPickerHTML(P, A)}${legendHTML}
     <div style="margin-top:8px;font-size:11px;color:var(--text-muted)">On/off state of each bit in the trip chain. Use <b>+ Add bit</b> to plot others.</div>
   </div>`;
 }

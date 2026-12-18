@@ -32,14 +32,18 @@ function buildRequiredConditionsBlock(cause) {
   </div>`;
 }
 
-function renderBanner() {
+// opts.keepPicks: redraw the same event (e.g. the first bit pinned onto an empty Digital Bits
+// panel) without dropping the operator's pinned bits, analog picks and zoom.
+function renderBanner(opts) {
   if (PARSED.format === 'form6') { renderForm6Banner(); return; }
   if (PARSED.format === 'sel851') { renderSel851Banner(); return; }
   const el = document.getElementById('tripBanner');
   const cause = ANALYSIS.tripCause;
-  EXTRA_FLAG_BITS = [];
-  resetAnalogPicks();
-  resetChartZoom(); // a freshly (re)loaded event has a different sample range — don't carry over a stale zoom window from whatever was previously displayed
+  if (!(opts && opts.keepPicks)) {
+    EXTRA_FLAG_BITS = [];
+    resetAnalogPicks();
+    resetChartZoom(); // a freshly (re)loaded event has a different sample range — don't carry over a stale zoom window from whatever was previously displayed
+  }
 
   // ── DEBUG PANEL — shows parsing diagnostics ──
   const D = PARSED._debug || {};
