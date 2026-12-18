@@ -23,7 +23,24 @@ function currentBitState(label) {
   // reported "NOT SV21T not turning red even though SV21T isn't asserted" bug. Report false with
   // a neverSeen flag so a caller that truly needs to distinguish "confirmed off" from "never
   // observed" still can, while the common state-based logic just sees false.
-  return seen ? { state, asOf } : { state: false, asOf: 'throughout this record (never asserted)', neverSeen: true };
+  if (seen) return { state, asOf };
+  // A latch's SETnn / RSTnn equation is not a recorded bit; work it out from its own equation so
+  // the logic chart shows which side of the latch is being driven.
+  const derived = llgDerivedLatchEqState(label);
+  if (derived) return derived;
+  return { state: false, asOf: 'throughout this record (never asserted)', neverSeen: true };
+}
+function llgDerivedLatchEqState(label) {
+  if (!/^(SET|RST)\d+$/.test(label) || typeof getEquationRefIndex !== 'function') return null;
+  const eq = getEquationRefIndex(PARSED).eqByLabel[label];
+  if (!eq) return null;
+  const guard = llgDerivedLatchEqState._busy || (llgDerivedLatchEqState._busy = new Set());
+  if (guard.has(label)) return null;
+  guard.add(label);
+  try {
+    const v = llgEvalNode(llgParse(llgTokenize(eq)), n => currentBitState(n));
+    return { state: v, asOf: 'worked out from its equation (not a recorded bit)', derived: true };
+  } catch (e) { return null; } finally { guard.delete(label); }
 }
 
 // Renders the graph from buildLocalLogicGraph as a compact, horizontally-scrollable row of
@@ -66,6 +83,7 @@ function renderLLGLegend() {
     <span>${dashSample(LLG_NOT_DASH)} Negated (NOT)</span>
     <span>${dashSample(LLG_TRIG_DASH)} Edge-triggered (R_TRIG/F_TRIG)</span>
     <span>${mergeSample} AND inputs (no bracket = OR)</span>
+    <span><b style="font-size:9px;">S</b>/<b style="font-size:9px;">R</b> Latch set / reset input (reset wins)</span>
     <span>🖱️ Hover a line for details</span>
     <span>⏱️ Timer running: color moves along the line</span>
   </div>`;
@@ -641,7 +659,8 @@ function renderLocalLogicGraph(graph, P, tripFocus) {
   const edgeTitleText = e => {
     const off = srcOffReason(e);
     const note = off ? ` — ${e.from} is disabled (${off}), always ${/\bNOT\b/.test(e.mod || '') ? 'TRUE through this NOT' : 'FALSE'}` : '';
-    return `${e && e.mod ? e.mod + ' ' : ''}${e ? e.from : '?'} → ${e ? e.to : '?'}${note}`.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const role = e && e.latchRole ? (e.latchRole === 'S' ? ' (sets the latch)' : ' (resets the latch; reset wins)') : '';
+    return `${e && e.mod ? e.mod + ' ' : ''}${e ? e.from : '?'} → ${e ? e.to : '?'}${role}${note}`.replace(/&/g, '&amp;').replace(/</g, '&lt;');
   };
   const edgeTitleTag = e => `<title>${edgeTitleText(e)}</title>`;
   const hitArea = (d, e) => `<path d="${d}" fill="none" stroke="transparent" stroke-width="12">${edgeTitleTag(e)}</path>`;
@@ -768,6 +787,17 @@ function renderLocalLogicGraph(graph, P, tripFocus) {
     ys.forEach(y => { bracketsHTML += `<path d="M ${bx} ${y} L ${targetX} ${y}" fill="none" stroke="${color}" stroke-width="1.5"/>`; });
   });
   linesHTML += bracketsHTML;
+
+  // Latch inputs: SETnn and RSTnn both run into LTnn but are not an OR — mark each port S or R.
+  allMeta.forEach(m => {
+    const role = m.e.latchRole;
+    if (!role) return;
+    const b = pos[m.rightLbl];
+    if (!b) return;
+    const y = portY(m, b, false);
+    const tip = role === 'S' ? 'Set input: turns the latch on' : 'Reset input: turns the latch off (reset wins over set)';
+    linesHTML += `<text x="${b.x - 4}" y="${y - 3}" text-anchor="end" font-size="9" font-weight="700" font-family="var(--sans)" fill="var(--text-dim)"><title>${tip}</title>${role}</text>`;
+  });
 
   // Feedback edges (an SV gated by its OWN timed output, e.g. "SV09 := ... OR SV09T") are drawn
   // as a small self-loop arc off the box's right edge with a dashed style, rather than a line

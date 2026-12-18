@@ -217,7 +217,7 @@ function pickupRefLines(P, A, kind) {
       const pct = cd.VNOM ? ` (${Math.round(r.pickup / cd.VNOM * 100)}%)` : '';
       const what = r.type === 'UV' ? 'undervoltage' : 'overvoltage', dir = r.type === 'UV' ? 'below' : 'above';
       out.push({ value: v, label: `${g.name} ${what} ${fmtPri(r.pickup * ptr / 1000)} kV${pct} — trips ${dir}${strong ? ' · in this trip' : ''}`,
-        color: r.type === 'UV' ? '#fbbf24' : '#f87171', strong });
+        color: r.type === 'UV' ? '#fbbf24' : '#f87171', strong, keep: true });
     }
   }
   return out;

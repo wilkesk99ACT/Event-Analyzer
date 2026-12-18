@@ -90,7 +90,11 @@ function getEquationRefIndex(P) {
       const label = m[1];
       if (eqByLabel[label]) continue;
       const rhs = m[2].split('#')[0].trim();
-      if (!/^[A-Z][A-Z0-9_ ()]*$/.test(rhs)) continue; // not boolean-looking — skip
+      // May open with a parenthesis: CL3P := (PB11_PUL AND LT05 OR CC3 OR SV10T) AND ... was
+      // being skipped, so the close equation never showed up as a consumer of LT10.
+      // Or with a digit: SET10 := 50P1T OR 50G1T OR ... starts with a protection element.
+      if (!/^[A-Z0-9(][A-Z0-9_ ()]*$/.test(rhs)) continue; // not boolean-looking — skip
+      if (/^[\d ]+$/.test(rhs)) continue; // a plain number (pickup, count) is not logic
       if (/^(Y|N|NA|OFF)$/.test(rhs) || /^[A-Z]\d$/.test(rhs)) continue; // Y/N flags, curve codes (U1, C2, ...)
       // A bare space-separated identifier list with no boolean operator at all (e.g. SER1's
       // list of bits to record for the sequence-of-events report) isn't a SELOGIC equation,
@@ -402,6 +406,28 @@ function getInputGroups(eq) {
   });
 }
 
+// The SET/RST equation labels that belong to latch number `num` ("10", "05" or "5" — relays
+// differ on zero padding), as they appear in this file's settings.
+function llgLatchEqLabels(num, eqByLabel) {
+  const n = parseInt(num, 10);
+  const forms = Array.from(new Set([String(n), String(n).padStart(2, '0')]));
+  const out = [];
+  [['SET', 'S'], ['RST', 'R']].forEach(([pre, role]) => {
+    const lbl = forms.map(f => pre + f).find(l => eqByLabel[l]);
+    if (lbl) out.push({ label: lbl, role });
+  });
+  return out;
+}
+// SETnn/RSTnn → LTnn, for walking forward from a SET or RST box.
+function llgLatchOf(label, P) {
+  const m = /^(SET|RST)(\d+)$/.exec(label || '');
+  if (!m) return null;
+  const n = parseInt(m[2], 10);
+  const lt = (P.latchSettings || []).find(l => l.num === n);
+  if (lt && lt.label) return { lt: lt.label, role: m[1] === 'SET' ? 'S' : 'R' };
+  return { lt: `LT${m[2]}`, role: m[1] === 'SET' ? 'S' : 'R' };
+}
+
 function buildLocalLogicGraph(P, label, maxForwardCols, maxBackwardCols, scoped) {
   maxForwardCols = maxForwardCols || 6;
   maxBackwardCols = maxBackwardCols || 10;
@@ -493,6 +519,18 @@ function buildLocalLogicGraph(P, label, maxForwardCols, maxBackwardCols, scoped)
     if (target === 'CLOSE') {
       edges.push({ from: 'CL', to: target, mod: '', andGroup: null });
       return (!placed.has('CL')) ? ['CL'] : [];
+    }
+    // A latch bit (LTnn) has no equation of its own: SETnn drives it on, RSTnn drives it off
+    // (reset wins). Show both as its inputs, marked S and R, so their own equations expand
+    // behind them like any other bit.
+    const ltM = target.match(/^LT(\d+)$/);
+    if (ltM) {
+      const found = [];
+      llgLatchEqLabels(ltM[1], eqByLabel).forEach(({ label: lbl, role }) => {
+        edges.push({ from: lbl, to: target, mod: '', andGroup: null, latchRole: role });
+        if (!placed.has(lbl)) found.push(lbl);
+      });
+      return found;
     }
     // A protection-element timed output (59G1T, 51P1T, and the like) has no SELOGIC equation of
     // its own — it's a fixed firmware relationship between the element's own raw pickup/level bit
@@ -623,7 +661,17 @@ function buildLocalLogicGraph(P, label, maxForwardCols, maxBackwardCols, scoped)
           }
         }
         if (l === 'CL') { edges.push({ from: l, to: 'CLOSE', mod: '', andGroup: null }); if (!placed.has('CLOSE')) nextFrontier.add('CLOSE'); }
+        const latchOut = llgLatchOf(l, P);
+        if (latchOut) {
+          // SETnn/RSTnn are never named in another equation; they feed LTnn by firmware.
+          addInputsFor(latchOut.lt).forEach(d => { if (!placed.has(d) && d !== l) { placed.add(d); if (priorColumnArr) priorColumnArr.push(d); else nextFrontier.add(d); } });
+          if (!placed.has(latchOut.lt)) nextFrontier.add(latchOut.lt);
+        }
         (refIndex[l] || []).forEach(ref => {
+          // A latch that is only a side input here (LT05 "push buttons unlocked", LT02 "reclose
+          // enabled") is named in every SET/RST it gates, often its own toggle. Following those
+          // pulls every pushbutton latch into the chart; only the clicked latch gets them.
+          if (/^LT\d+$/.test(l) && l !== label && /^(SET|RST)\d+$/.test(ref)) return;
           if (!placed.has(ref)) nextFrontier.add(ref);
           // The edge from `l` into `ref` is created INSIDE this call (via processGroups, using
           // l's real mod/andGroup identity) — it has to run even when ref is terminal, or the
@@ -685,11 +733,16 @@ function buildLocalLogicGraph(P, label, maxForwardCols, maxBackwardCols, scoped)
     {
       const colOfF = {};
       forward.forEach((col, i) => col.forEach(l => { colOfF[l] = i; }));
+      // A two-way pair (LT02 feeds SET02 through "NOT LT02", SET02 feeds LT02) has no
+      // left-to-right order; bumping it would loop forever. Leave those where they were found.
+      const pairKeys = new Set(edges.map(e => e.from + '\u0000' + e.to));
+      const twoWay = e => pairKeys.has(e.to + '\u0000' + e.from);
       let changed = true, guard = 0;
-      while (changed && guard++ < forward.length + edges.length + 5) {
+      const guardMax = forward.length + edges.length + 5;
+      while (changed && guard++ < guardMax) {
         changed = false;
         edges.forEach(e => {
-          if (e.feedback) return;
+          if (e.feedback || twoWay(e)) return;
           const cf = colOfF[e.from], ct = colOfF[e.to];
           if (cf == null || ct == null || cf < ct) return; // both must be forward-placed, and already correctly ordered otherwise
           const oldCol = forward[ct];

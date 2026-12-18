@@ -23,12 +23,14 @@ function renderMagnitudeChartSVG(traces, opts) {
   traces.forEach(t => { allVals = allVals.concat(t.values); });
   // Pickup reference lines (opts.refLines: [{value, label, color, strong}]). One near the data
   // widens the scale to include it; one far above (a 50P set at 10× load) would flatten the
-  // traces, so it is listed along the top edge instead of drawn.
+  // traces, so it is listed along the top edge instead of drawn. A line marked keep (voltage
+  // pickups) is always drawn: with a dead or sagging bus, "voltage sits far below the
+  // undervoltage level" is the story, so the scale stretches to show it.
   const dataMax = Math.max(...allVals.filter(v => isFinite(v)));
   const refIn = [], refAbove = [];
   for (const r of opts.refLines || []) {
     if (!(r.value > 0) || !isFinite(r.value)) continue;
-    (r.value <= Math.max(dataMax * 1.6, 1e-9) ? refIn : refAbove).push(r);
+    (r.keep || r.value <= Math.max(dataMax * 1.6, 1e-9) ? refIn : refAbove).push(r);
   }
   refIn.forEach(r => allVals.push(r.value));
   let minV = Math.min(...allVals);

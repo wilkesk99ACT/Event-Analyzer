@@ -585,12 +585,121 @@ function analyzeCloseAttempt(P, A, prevEvent) {
 function ctBlockerPhrase(b, P) {
   const g = typeof rcGloss === 'function' ? rcGloss(P, b.name) : b.name;
   if (b.kind === 'pulse-only') return `${g} pulsed for one processing interval only; the output did not respond`;
-  if (b.kind === 'timer-not-expired') return `${g} did not time out (input came on, but not long enough)`;
+  if (b.kind === 'timer-not-expired') return `${g} did not time out (input came on, but not long enough)${ctTimerNote(P, b.name)}`;
   if (b.kind === 'latch-not-set') return `${g} is not set${b.latch && b.latch.comment ? ` ("${b.latch.comment}")` : ''}`;
   if (b.kind === 'not-together') return `the terms of ${b.text} were never on at the same time`;
   if (b.cls && b.cls.cls === 'analog') return `${b.name} (analog comparison, not evaluated)`;
-  if (b.negated) return `${g} is on; the path needs it off${b.latch && b.latch.comment ? ` — "${b.latch.comment}"` : ''}`;
+  if (b.negated && b.latch) { const s = ctLatchStoryText(P, b.name); return `${g} is on; the path needs it off${b.latch.comment ? ` — "${b.latch.comment}"` : ''}${s ? `. ${s}` : ''}`; }
+  if (b.negated) return `${g} is on; the path needs it off${ctOnViaNote(P, b.name)}`;
   return `${g} never came on${b.cls && b.cls.cls !== 'other' ? ` (${b.cls.what})` : ''}`;
+}
+
+// ── Why a bit is where it is at the end of the record ──
+// How many times a recorded bit came on inside the record (a chattering element restarts every
+// pickup timer it feeds, which is the usual reason a long "voltage good for N minutes" timer
+// never runs out).
+function ctRises(P, name) {
+  let n = 0;
+  for (const t of (P.digitalTransitions || [])) for (const c of t.changes) if (c.label === name && c.asserted) n++;
+  return n;
+}
+function ctLastIdx(P) { return P.analogData && P.analogData.length ? P.analogData.length - 1 : 0; }
+// The OR-branches of an SV's (or any defined bit's) equation that are true at the end of the
+// record, e.g. SV08 := 27YAB1 OR … OR 27YCA1 → ["27YCA1"].
+function ctOnVia(P, name) {
+  const sv = /^SV\d+$/.test(name) ? ctSv(P, name) : null;
+  if (!sv) return [];
+  const a = ctAst(sv.equation);
+  if (!a.node) return [];
+  const last = ctLastIdx(P);
+  return llgFlatten(a.node, 'OR').filter(br => ctEvalAt(P, br, last, a.comparisons).v).map(br => ctNodeText(br) || '');
+}
+function ctOnViaNote(P, name) {
+  const via = ctOnVia(P, name);
+  const parts = [];
+  if (via.length) parts.push(`on via ${via.join(', ')}`);
+  if (ctRecorded(P, name)) {
+    const r = ctRises(P, name);
+    if (r >= 2) parts.push(`came on ${r} times in this record`);
+  }
+  return parts.length ? ` (${parts.join('; ')})` : '';
+}
+// SVnT that is off: what its timer needs, and why it has not run out.
+function ctTimerNote(P, name) {
+  const m = /^SV(\d+)T$/.exec(name || '');
+  const sv = m ? ctSv(P, name) : null;
+  if (!sv) return '';
+  const freq = (P.eventInfo && P.eventInfo.freq) || 60;
+  const input = `SV${m[1]}`;
+  const parts = [`needs ${input} on for ${ctFmtMs(sv.pickupDelay / freq * 1000)} (SV${m[1]}PU = ${sv.pickupDelay} cyc)`];
+  if (ctRecorded(P, input)) {
+    const r = ctRises(P, input);
+    const onEnd = bitStateAtAnalogIdx(P, input, ctLastIdx(P)).state;
+    if (r >= 2) parts.push(`${input} restarted ${r} times in this record`);
+    if (!onEnd) {
+      // What is holding the timer's input off right now.
+      const a = ctAst(sv.equation);
+      if (a.node) {
+        const why = ctWhyNeverTrue(P, a.node, [ctLastIdx(P)], a.comparisons, 0, new Set([input]));
+        const roots = ctRootBlockers(why).filter(x => x.kind === 'leaf');
+        if (roots.length) parts.push(`${input} is off at the end: ${roots.map(x => x.negated ? `${rcGloss(P, x.name)} on${ctOnViaNote(P, x.name)}` : `${rcGloss(P, x.name)} off`).join(', ')}`);
+      }
+    } else parts.push(`${input} is on at the end, timing`);
+  }
+  return ` — ${name} ${parts.join('; ')}`;
+}
+
+// A latch (LTn) that blocks the close: what set it, whether anything would set it again, and
+// what its reset equation still needs besides the close command itself.
+function ctLatchStory(P, name) {
+  const lt = ctLatch(P, name);
+  if (!lt || !P || !P.analogData || !P.analogData.length) return null;
+  const last = ctLastIdx(P);
+  const clean = e => String(e || '').split('#')[0].trim();
+  const out = { name, set: clean(lt.setEquation), reset: clean(lt.resetEquation), comment: lt.comment || '',
+    onAtStart: ctRecorded(P, name) ? bitStateAtAnalogIdx(P, name, 0).state : null,
+    onAtEnd: ctRecorded(P, name) ? bitStateAtAnalogIdx(P, name, last).state : null,
+    setOnNow: [], setInRecord: [], setTerms: [], resetPaths: [] };
+  const s = ctAst(lt.setEquation);
+  if (s.node) {
+    const pts = ctSamplePoints(P, 0, last);
+    const brs = llgFlatten(s.node, 'OR');
+    out.setTerms = brs.map(b => ctNodeText(b) || '');
+    out.setOnNow = brs.filter(b => ctEvalAt(P, b, last, s.comparisons).v).map(b => ctNodeText(b) || '');
+    out.setInRecord = brs.filter(b => pts.some(i => ctEvalAt(P, b, i, s.comparisons).v)).map(b => ctNodeText(b) || '');
+  }
+  const r = ctAst(lt.resetEquation);
+  if (r.node) {
+    out.resetPaths = llgFlatten(r.node, 'OR').map(br => {
+      const ops = llgFlatten(br, 'AND');
+      const isCmd = o => { const ls = llgCollectLeaves(o); return ls.length && ls.every(l => !/\bNOT\b/.test(l.mod || '') && ctClassOf(l.name).cls === 'operator'); };
+      const cmd = ops.filter(isCmd).map(o => ctNodeText(o) || '');
+      const missing = ops.filter(o => !isCmd(o) && !ctEvalAt(P, o, last, r.comparisons).v).map(o => {
+        const t = ctNodeText(o) || '';
+        if (o.op === 'VAR' && /^SV\d+T$/.test(o.name)) return `${rcGloss(P, o.name)} is off${ctTimerNote(P, o.name)}`;
+        if (o.op === 'NOT' && o.c && o.c.op === 'VAR') return `${rcGloss(P, o.c.name)} is on${ctOnViaNote(P, o.c.name)}`;
+        return `${rcGlossText(P, t)} is not true`;
+      });
+      return { text: ctNodeText(br) || '', cmd, missing };
+    });
+  }
+  return out;
+}
+function ctLatchStoryText(P, name) {
+  const st = ctLatchStory(P, name);
+  if (!st) return '';
+  const bits = [];
+  // Reset side first: that is what the operator has to get past.
+  if (st.reset) {
+    const ready = st.resetPaths.find(p => !p.missing.length);
+    if (ready) bits.push(`It resets on ${st.reset}${ready.cmd.length ? `; nothing else is missing now, so ${ready.cmd.join(' / ')} would reset it (the command that resets it may only clear the latch; send the close again if it does not close)` : ' — that is true now, so it should already be clearing'}`);
+    else bits.push(`It resets only on ${st.reset}, and that cannot happen now: ${st.resetPaths.map(p => p.missing.join('; ')).filter(Boolean).join(' — or — ')}${st.resetPaths.some(p => p.cmd.length) ? '. A close command sent before then is ignored' : ''}`);
+  } else bits.push(`No reset equation (RST${name.slice(2)}) — it stays on until the settings change`);
+  // Set side.
+  if (st.setOnNow.length) bits.push(`It would set again at once: ${st.setOnNow.map(t => rcGlossText(P, t)).join(', ')} ${st.setOnNow.length > 1 ? 'are' : 'is'} on now (SET${name.slice(2)} := ${st.set})`);
+  else if (st.setInRecord.length) bits.push(`Set in this record by ${st.setInRecord.map(t => rcGlossText(P, t)).join(', ')}; none of its set terms is on now`);
+  else if (st.onAtStart) bits.push(`It was already on when this record starts, so it was set earlier by one of SET${name.slice(2)} := ${st.set}; none of those is on now — the SER shows which one and when`);
+  return bits.join('. ');
 }
 
 // Where the outcome of a close that outlasts the record will show. ER often catches only CF,
